@@ -156,7 +156,7 @@ func (p *sequenceState) Next(w decoderwork.Work) (ready, done bool, err error) {
 			if br.overread() {
 				return false, false, io.ErrUnexpectedEOF
 			}
-			p.literals, p.offset, p.match = s.next(br, p.ll, p.ml, p.of)
+			p.literals, p.offset, p.match = s.nextStep(br, p.ll, p.ml, p.of)
 			br.fill()
 			p.phase = 4
 		case 4:
@@ -207,6 +207,25 @@ func (p *sequenceState) Next(w decoderwork.Work) (ready, done bool, err error) {
 		}
 	}
 }
+func (s *sequenceDecs) nextStep(br *bitReader, llState, mlState, ofState decSymbol) (ll, mo, ml int) {
+	// Final will not read from stream.
+	ll, llB := llState.final()
+	ml, mlB := mlState.final()
+	mo, moB := ofState.final()
+
+	// extra bits are stored in reverse order.
+	br.fill()
+	mo += br.getBits(moB)
+	if s.maxBits > 32 {
+		br.fill()
+	}
+	// matchlength+literal length, max 32 bits
+	ml += br.getBits(mlB)
+	ll += br.getBits(llB)
+	mo = s.adjustOffset(mo, ll, moB)
+	return
+}
+
 func (p *sequenceState) Copied() { p.phase = 5 }
 func (p *sequenceState) Clear()  { *p = sequenceState{} }
 

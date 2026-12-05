@@ -278,6 +278,9 @@ func (d *Decoder) Reset(r io.Reader) error {
 // Options are applied on top of the existing options.
 // Some options cannot be changed on reset and will return an error.
 func (d *Decoder) ResetWithOptions(r io.Reader, opts ...DOption) error {
+	if d.bounded != nil {
+		return ErrBoundedMode
+	}
 	if d.current.err == ErrDecoderClosed {
 		return d.current.err
 	}
