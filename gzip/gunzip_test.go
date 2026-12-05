@@ -583,20 +583,41 @@ func TestNilStream(t *testing.T) {
 }
 
 func TestTruncatedStreams(t *testing.T) {
-	const data = "\x1f\x8b\b\x04\x00\tn\x88\x00\xff\a\x00foo bar\xcbH\xcd\xc9\xc9\xd7Q(\xcf/\xcaI\x01\x04:r\xab\xff\f\x00\x00\x00"
+	const original = "\x1f\x8b\b\x04\x00\tn\x88\x00\xff\a\x00foo bar\xcbH\xcd\xc9\xc9\xd7Q(\xcf/\xcaI\x01\x04:r\xab\xff\f\x00\x00\x00"
+
+	cases := []struct {
+		name   string
+		prefix string // complete members before the truncated one
+		data   string
+	}{
+		{name: "original", data: original},
+		{name: "truncated name", data: "\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff\x01"},
+		{name: "truncated comment", data: "\x1f\x8b\x08\x10\x00\x00\x00\x00\x00\xff\x01"},
+		{name: "second member truncated name", prefix: original, data: "\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff\x01"},
+	}
 
 	// Intentionally iterate starting with at least one byte in the stream.
-	for i := 1; i < len(data)-1; i++ {
-		r, err := NewReader(strings.NewReader(data[:i]))
-		if err != nil {
-			if err != io.ErrUnexpectedEOF {
-				t.Errorf("NewReader(%d) on truncated stream: got %v, want %v", i, err, io.ErrUnexpectedEOF)
+	for _, tc := range cases {
+		for i := 1; i < len(tc.data); i++ {
+			r, err := NewReader(strings.NewReader(tc.prefix + tc.data[:i]))
+			if err != nil {
+				if err != io.ErrUnexpectedEOF {
+					t.Errorf("NewReader(%s-%d) on truncated stream: got %v, want %v", tc.name, i, err, io.ErrUnexpectedEOF)
+				}
+				continue
 			}
-			continue
-		}
-		_, err = io.Copy(io.Discard, r)
-		if err != io.ErrUnexpectedEOF {
-			t.Errorf("io.Copy(%d) on truncated stream: got %v, want %v", i, err, io.ErrUnexpectedEOF)
+			// io.Copy uses Reader.WriteTo.
+			_, err = io.Copy(io.Discard, r)
+			if err != io.ErrUnexpectedEOF {
+				t.Errorf("io.Copy(%s-%d) on truncated stream: got %v, want %v", tc.name, i, err, io.ErrUnexpectedEOF)
+			}
+			if err := r.Reset(strings.NewReader(tc.prefix + tc.data[:i])); err != nil {
+				t.Fatalf("Reset(%s-%d): %v", tc.name, i, err)
+			}
+			_, err = io.ReadAll(struct{ io.Reader }{r})
+			if err != io.ErrUnexpectedEOF {
+				t.Errorf("Read(%s-%d) on truncated stream: got %v, want %v", tc.name, i, err, io.ErrUnexpectedEOF)
+			}
 		}
 	}
 }
@@ -767,5 +788,86 @@ func TestBufferedPartialCopyGzip(t *testing.T) {
 	}
 	if err != nil {
 		t.Errorf("reading the remainder: %v", err)
+	}
+}
+
+func TestWriteToThenReadSingleStream(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	w.Write([]byte("first"))
+	w.Close()
+	w.Reset(&buf)
+	w.Write([]byte("second"))
+	w.Close()
+
+	z, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	z.Multistream(false)
+	// WriteTo consumes the single member, just like Read would.
+	if _, err := z.WriteTo(io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	// A later Read must report io.EOF. Without state carried over from
+	// WriteTo, Read tries to interpret the next member's header bytes as
+	// a checksum and reports ErrChecksum instead.
+	var p [8]byte
+	if _, err := z.Read(p[:]); err != io.EOF {
+		t.Fatalf("got %v, want io.EOF", err)
+	}
+}
+
+// eofWriter accepts up to n bytes and reports io.EOF. A destination that
+// returns io.EOF is a write failure, not the end of the compressed stream.
+type eofWriter struct{ n int }
+
+func (w *eofWriter) Write(p []byte) (int, error) {
+	if len(p) > w.n {
+		p = p[:w.n]
+	}
+	return len(p), io.EOF
+}
+
+func TestWriteToDoesNotTreatWriterEOFAsEndOfStream(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	if _, err := w.Write([]byte("payload for checksum verification")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	z, err := NewReader(bytes.NewReader(buf.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst := &eofWriter{n: 4}
+	n, err := z.WriteTo(dst)
+	if err != io.EOF {
+		t.Fatalf("first WriteTo: got %v, want io.EOF", err)
+	}
+	if n != 4 {
+		t.Fatalf("first WriteTo wrote %d bytes, want 4", n)
+	}
+
+	// A destination write failure is not truncated gzip input. Later calls
+	// must keep reporting the writer's io.EOF (identifiable via errors.Is),
+	// neither as a clean end of stream nor as io.ErrUnexpectedEOF.
+	n2, err2 := z.WriteTo(dst)
+	if !errors.Is(err2, io.EOF) || err2 == io.EOF || errors.Is(err2, io.ErrUnexpectedEOF) {
+		t.Errorf("second WriteTo: got %v, want a wrapped io.EOF", err2)
+	}
+	if n2 != 0 {
+		t.Errorf("second WriteTo wrote %d bytes, want 0", n2)
+	}
+	rn, rerr := z.Read(make([]byte, 4))
+	if !errors.Is(rerr, io.EOF) || rerr == io.EOF || errors.Is(rerr, io.ErrUnexpectedEOF) {
+		t.Errorf("Read after failed WriteTo: got %v, want a wrapped io.EOF", rerr)
+	}
+	if rn != 0 {
+		t.Errorf("Read after failed WriteTo returned %d bytes, want 0", rn)
 	}
 }

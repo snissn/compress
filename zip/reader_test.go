@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1283,6 +1284,49 @@ func TestFSWalk(t *testing.T) {
 	}
 }
 
+// TestFSWalkBadFile verifies that an archive with an entry named "." does not
+// send fs.WalkDir into unbounded recursion. Such an entry decodes to a
+// directory whose own name is ".", so without the guard in ReadDir the walker
+// descends into it forever and the process dies with a stack overflow.
+func TestFSWalkBadFile(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	zw := NewWriter(&buf)
+	hdr := &FileHeader{Name: "."}
+	hdr.SetMode(fs.ModeDir | 0o755)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatalf("create zip header: %v", err)
+	}
+	if _, err = w.Write([]byte("some data")); err != nil {
+		t.Fatalf("write zip contents: %v", err)
+	}
+	if err = zw.Close(); err != nil {
+		t.Fatalf("close zip writer: %v", err)
+	}
+
+	zr, err := NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("create zip reader: %v", err)
+	}
+
+	var count int
+	errRepeat := errors.New("repeated call to path")
+	err = fs.WalkDir(zr, ".", func(p string, d fs.DirEntry, err error) error {
+		count++
+		if count > 2 { // once for the directory read, once for the error
+			return errRepeat
+		}
+		return err
+	})
+	if err == nil {
+		t.Fatal("expected error from invalid file name")
+	} else if errors.Is(err, errRepeat) {
+		t.Fatal(err)
+	}
+}
+
 func TestFSModTime(t *testing.T) {
 	t.Parallel()
 	z, err := OpenReader("testdata/subdir.zip")
@@ -1912,5 +1956,232 @@ func BenchmarkReaderManyShallowFiles(b *testing.B) {
 			b.Fatal(err)
 		}
 		zr.Open("does-not-exist")
+	}
+}
+
+// TestNameDecoder verifies that a NameDecoder passed via ReaderOptions may
+// rewrite Name and Comment before UTF-8 detection runs.
+func TestNameDecoder(t *testing.T) {
+	rawName := "\x93\xfa\x96{\x8c\xea.txt"
+	rawComment := "\x83R\x83\x81\x83\x93\x83g"
+	decodedName := "日本語.txt"
+	decodedComment := "コメント"
+
+	var buf bytes.Buffer
+	zw := NewWriter(&buf)
+	if _, err := zw.CreateHeader(&FileHeader{
+		Name:    rawName,
+		Comment: rawComment,
+		NonUTF8: true,
+		Method:  Store,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var called int
+	decoder := func(f *FileHeader) error {
+		called++
+		if f.Name != rawName {
+			t.Errorf("decoder got Name=%q, want %q", f.Name, rawName)
+		}
+		if f.Comment != rawComment {
+			t.Errorf("decoder got Comment=%q, want %q", f.Comment, rawComment)
+		}
+		f.Name = decodedName
+		f.Comment = decodedComment
+		// Mark the entry as UTF-8 now that the decoder has rewritten it.
+		f.Flags |= 0x800
+		return nil
+	}
+	zr, err := NewReaderWithOptions(bytes.NewReader(buf.Bytes()), int64(buf.Len()), ReaderOptions{NameDecoder: decoder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("NameDecoder called %d times, want 1", called)
+	}
+	if len(zr.File) != 1 {
+		t.Fatalf("File count = %d, want 1", len(zr.File))
+	}
+	got := zr.File[0]
+	if got.Name != decodedName {
+		t.Errorf("Name = %q, want %q", got.Name, decodedName)
+	}
+	if got.Comment != decodedComment {
+		t.Errorf("Comment = %q, want %q", got.Comment, decodedComment)
+	}
+	if got.NonUTF8 {
+		t.Errorf("NonUTF8 = true, want false after decoder rewrite to UTF-8")
+	}
+}
+
+// TestNameDecoderDefault verifies that NewReader preserves the existing
+// behavior when no decoder is supplied.
+func TestNameDecoderDefault(t *testing.T) {
+	rawName := "\x93\xfa\x96{\x8c\xea.txt"
+
+	var buf bytes.Buffer
+	zw := NewWriter(&buf)
+	if _, err := zw.CreateHeader(&FileHeader{
+		Name:    rawName,
+		NonUTF8: true,
+		Method:  Store,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	zr, err := NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 1 {
+		t.Fatalf("File count = %d, want 1", len(zr.File))
+	}
+	if zr.File[0].Name != rawName {
+		t.Errorf("Name = %q, want raw %q", zr.File[0].Name, rawName)
+	}
+	if !zr.File[0].NonUTF8 {
+		t.Errorf("NonUTF8 = false, want true for non-UTF-8 raw name")
+	}
+}
+
+// TestNameDecoderError verifies that an error returned by the decoder is
+// propagated from NewReaderWithOptions.
+func TestNameDecoderError(t *testing.T) {
+	var buf bytes.Buffer
+	zw := NewWriter(&buf)
+	if _, err := zw.CreateHeader(&FileHeader{Name: "file.txt", Method: Store}); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	wantErr := fmt.Errorf("decode failure")
+	_, err := NewReaderWithOptions(bytes.NewReader(buf.Bytes()), int64(buf.Len()), ReaderOptions{NameDecoder: func(*FileHeader) error { return wantErr }})
+	if err != wantErr {
+		t.Errorf("NewReaderWithOptions err = %v, want %v", err, wantErr)
+	}
+}
+
+// TestReaderInfoZIPMaxUint32Fields checks archives written by Info-ZIP 3.0
+// where a 32-bit size or header offset is exactly 0xFFFFFFFF. Info-ZIP stores
+// such values directly, without a Zip64 extra field.
+func TestReaderInfoZIPMaxUint32Fields(t *testing.T) {
+	type wantFile struct {
+		name       string
+		size       uint64
+		dataOffset int64
+		content    []byte // checked if non-nil
+	}
+	tests := []struct {
+		golden string
+		files  []wantFile
+	}{
+		{
+			// Stored entry of 4GiB-1 bytes: CompressedSize and
+			// UncompressedSize are both 0xFFFFFFFF.
+			golden: "infozip-store-4g-minus-1",
+			files: []wantFile{
+				{name: "big4g-1.bin", size: 1<<32 - 1, dataOffset: 41},
+			},
+		},
+		{
+			// The second local file header starts at offset 0xFFFFFFFF.
+			golden: "infozip-offset-eq-4g",
+			files: []wantFile{
+				{name: "first", size: 1<<32 - 36, dataOffset: 35},
+				{name: "small.bin", size: 42, dataOffset: 1<<32 + 38, content: make([]byte, 42)},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.golden, func(t *testing.T) {
+			sf, err := readSparseFile(filepath.Join("testdata", "zip64", test.golden+".zsparse"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := NewReader(sf, sf.Size)
+			if err != nil {
+				t.Fatalf("NewReader: %v", err)
+			}
+			if len(r.File) != len(test.files) {
+				t.Fatalf("got %d files, want %d", len(r.File), len(test.files))
+			}
+			for i, want := range test.files {
+				f := r.File[i]
+				if f.Name != want.name {
+					t.Errorf("file %d: name = %q, want %q", i, f.Name, want.name)
+				}
+				if f.CompressedSize64 != want.size || f.UncompressedSize64 != want.size {
+					t.Errorf("%s: sizes = %d/%d, want %d", f.Name, f.CompressedSize64, f.UncompressedSize64, want.size)
+				}
+				off, err := f.DataOffset()
+				if err != nil {
+					t.Errorf("%s: DataOffset: %v", f.Name, err)
+				} else if off != want.dataOffset {
+					t.Errorf("%s: DataOffset = %d, want %d", f.Name, off, want.dataOffset)
+				}
+				if want.content == nil {
+					continue
+				}
+				rc, err := f.Open()
+				if err != nil {
+					t.Fatalf("%s: Open: %v", f.Name, err)
+				}
+				got, err := io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					t.Fatalf("%s: read: %v", f.Name, err)
+				}
+				if !bytes.Equal(got, want.content) {
+					t.Errorf("%s: content = %q, want %q", f.Name, got, want.content)
+				}
+			}
+		})
+	}
+}
+
+// TestReaderDirectorySizePlaceholder checks that a 0xFFFFFFFF directory size
+// in the end record is taken from the Zip64 end record, even when the record
+// count and offset fit in the end record.
+func TestReaderDirectorySizePlaceholder(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	fh := &FileHeader{
+		Name:               "x",
+		Method:             Deflate,
+		CompressedSize64:   1024,
+		UncompressedSize64: 5 << 30,
+	}
+	fw, err := w.CreateRaw(fh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.CopyN(fw, zeros{}, int64(fh.CompressedSize64)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The Zip64 entry makes the writer emit a Zip64 end record. Mark only
+	// the directory size in the end record as a placeholder, as the writer
+	// does for a central directory of 4 GiB - 1 bytes.
+	b := buf.Bytes()
+	le.PutUint32(b[len(b)-directoryEndLen+12:], uint32max)
+
+	r, err := NewReader(bytes.NewReader(b), int64(len(b)))
+	if err != nil {
+		t.Fatalf("NewReader: %v", err)
+	}
+	if len(r.File) != 1 || r.File[0].UncompressedSize64 != fh.UncompressedSize64 {
+		t.Fatalf("got %d files, want 1 of %d bytes", len(r.File), fh.UncompressedSize64)
 	}
 }

@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"math"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -351,6 +353,23 @@ func BenchmarkCompressBlockReference(b *testing.B) {
 	}
 }
 
+// lz4Converters are all LZ4 and LZ4s conversions in Go, and in assembly when available.
+var lz4Converters = func() map[string]func(dst, src []byte) ([]byte, int, error) {
+	m := map[string]func(dst, src []byte) ([]byte, int, error){
+		"LZ4-Go":        (&LZ4Converter{noAsm: true}).ConvertBlock,
+		"LZ4Snappy-Go":  (&LZ4Converter{noAsm: true}).ConvertBlockSnappy,
+		"LZ4s-Go":       (&LZ4sConverter{noAsm: true}).ConvertBlock,
+		"LZ4sSnappy-Go": (&LZ4sConverter{noAsm: true}).ConvertBlockSnappy,
+	}
+	if hasAsm {
+		m["LZ4"] = (&LZ4Converter{}).ConvertBlock
+		m["LZ4Snappy"] = (&LZ4Converter{}).ConvertBlockSnappy
+		m["LZ4s"] = (&LZ4sConverter{}).ConvertBlock
+		m["LZ4sSnappy"] = (&LZ4sConverter{}).ConvertBlockSnappy
+	}
+	return m
+}()
+
 func FuzzLZ4Block(f *testing.F) {
 	fuzz.AddFromZip(f, "testdata/fuzz/lz4-convert-corpus-raw.zip", fuzz.TypeRaw, false)
 	fuzz.AddFromZip(f, "testdata/fuzz/FuzzLZ4Block.zip", fuzz.TypeGoFuzz, false)
@@ -365,6 +384,49 @@ func FuzzLZ4Block(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > maxSize || len(data) == 0 {
 			return
+		}
+
+		// Convert again into a dst that is too small or too large by up to len(data).
+		const (
+			guard  = 16 // Bytes after cap(dst) that must stay untouched.
+			margin = 16 // Conversion must succeed with this much spare capacity.
+		)
+		h := crc32.ChecksumIEEE(data)
+		delta := int(h>>1) % len(data)
+		if h&1 == 0 {
+			delta = -delta
+		}
+		large := make([]byte, len(data)*2+4096)
+		// Bytes after len(src) that must not be copied to dst.
+		src := append(data[:len(data):len(data)], bytes.Repeat([]byte{0x55}, guard)...)[:len(data):len(data)]
+		src2 := append(data[:len(data):len(data)], bytes.Repeat([]byte{0x5a}, guard)...)[:len(data):len(data)]
+		for name, conv := range lz4Converters {
+			want, wantN, wantErr := conv(large[:0], src)
+			n := len(data) + delta
+			if wantErr == nil {
+				n = len(want) + delta
+			}
+			n = max(n, 0)
+			buf := bytes.Repeat([]byte{0xaa}, n+guard)
+			got, gotN, err := conv(buf[:0:n], src)
+			if bytes.Count(buf[n:], []byte{0xaa}) != guard {
+				t.Fatalf("%s: cap %d, need %d: wrote past cap(dst)", name, n, len(want))
+			}
+			if err == nil && bytes.IndexByte(buf[len(got):n], 0x55) >= 0 {
+				// src itself may hold 0x55; only a read past it depends on the guard.
+				buf2 := bytes.Repeat([]byte{0xaa}, n+guard)
+				conv(buf2[:0:n], src2)
+				if !bytes.Equal(buf, buf2) {
+					t.Fatalf("%s: read past len(src)", name)
+				}
+			}
+			switch {
+			case err == nil && (wantErr != nil || gotN != wantN || !bytes.Equal(got, want)),
+				err == ErrCorrupt && wantErr != ErrCorrupt,
+				err == ErrDstTooSmall && wantErr == nil && n >= len(want)+margin,
+				err != nil && err != ErrCorrupt && err != ErrDstTooSmall:
+				t.Fatalf("%s: cap %d: %v; with large dst: %d bytes, %v", name, n, err, len(want), wantErr)
+			}
 		}
 
 		lz4Decoded := make([]byte, len(data)*2+65536)
@@ -445,4 +507,154 @@ func FuzzLZ4Block(f *testing.F) {
 			panic(fmt.Sprintf("lz4 returned %d, conversion returned %v, input: %#v", lzN, cErr, data))
 		}
 	})
+}
+
+func TestLZ4ConvertBlockSrcBounds(t *testing.T) {
+	const guard = 16
+	for ll := 1; ll < 15; ll++ {
+		// A block of nothing but literals, which end at the last byte of src.
+		src := append([]byte{byte(ll) << 4}, bytes.Repeat([]byte{'a'}, ll)...)
+		n := len(src)
+		src = append(src, bytes.Repeat([]byte{0xaa}, guard)...)[:n:n]
+		for name, conv := range lz4Converters {
+			// The assembly doesn't bounds check, but what it reads past
+			// len(src) ends up in dst, right after the literals.
+			dst := make([]byte, 64)
+			out, got, err := conv(dst[:0], src)
+			if err != nil || got != ll {
+				t.Fatalf("%s ll=%d: got %d, %v", name, ll, got, err)
+			}
+			if bytes.IndexByte(dst[len(out):], 0xaa) >= 0 {
+				t.Fatalf("%s ll=%d: read past len(src): %x", name, ll, dst[len(out):len(out)+guard])
+			}
+		}
+	}
+}
+
+func TestLZ4ConvertBlockDstBounds(t *testing.T) {
+	// seq appends an LZ4 sequence with ll literals and a match; ml == 0 emits literals only.
+	seq := func(b []byte, ll int, offset uint16, ml int) []byte {
+		ext := func(b []byte, v int) []byte {
+			for ; v >= 255; v -= 255 {
+				b = append(b, 255)
+			}
+			return append(b, byte(v))
+		}
+		tok := byte(min(ll, 15)) << 4
+		if ml > 0 {
+			tok |= byte(min(ml-4, 15))
+		}
+		b = append(b, tok)
+		if ll >= 15 {
+			b = ext(b, ll-15)
+		}
+		b = append(b, bytes.Repeat([]byte{'a'}, ll)...)
+		if ml == 0 {
+			return b
+		}
+		b = append(b, byte(offset), byte(offset>>8))
+		if ml >= 19 {
+			b = ext(b, ml-19)
+		}
+		return b
+	}
+	tests := []struct {
+		name  string
+		start int // Smallest dst capacity tried.
+		src   []byte
+	}{
+		// A 3 or 4 byte literal header followed by a copy with a 5-byte repeat.
+		{"long-literal-copy", 69990, seq(seq(nil, 70000, 1, 65805), 5, 0, 0)},
+		{"long-literal-far-copy", 69990, seq(seq(nil, 70000, 3000, 65900), 5, 0, 0)},
+		{"literal-far-copy", 2990, seq(seq(nil, 3000, 3000, 65900), 5, 0, 0)},
+		// Matches needing more than one 5-byte repeat.
+		{"huge-copy", 0, seq(seq(nil, 10, 1, 100<<20), 5, 0, 0)},
+		{"huge-repeat", 0, seq(seq(seq(nil, 10, 1, 5), 0, 1, 100<<20), 5, 0, 0)},
+	}
+	const guard = 64
+	for _, tt := range tests {
+		for name, conv := range lz4Converters {
+			for dstLen := tt.start; dstLen < tt.start+100; dstLen++ {
+				// The assembly doesn't bounds check, so look for writes past cap(dst).
+				buf := bytes.Repeat([]byte{0xaa}, dstLen+guard)
+				_, _, err := conv(buf[:0:dstLen], tt.src)
+				if err != nil && err != ErrDstTooSmall {
+					t.Fatalf("%s/%s dstLen=%d: %v", tt.name, name, dstLen, err)
+				}
+				if bytes.Count(buf[dstLen:], []byte{0xaa}) != guard {
+					t.Fatalf("%s/%s dstLen=%d: wrote past cap(dst)", tt.name, name, dstLen)
+				}
+			}
+		}
+	}
+}
+
+func TestLZ4ConvertBlockLengthOverflow(t *testing.T) {
+	ext := func(b []byte, v int64) []byte {
+		b = append(b, bytes.Repeat([]byte{255}, int(v/255))...)
+		return append(b, byte(v%255))
+	}
+	// match appends one literal and a match of length ml at offset 1.
+	match := func(b []byte, ml int64) []byte {
+		return ext(append(b, 0x1f, 'a', 1, 0), ml-19)
+	}
+	// Each block is corrupt or decodes to more than math.MaxInt32 bytes.
+	tests := []struct {
+		name string
+		src  []byte
+	}{
+		{"literal-length", ext([]byte{0xf0}, math.MaxInt32-15)},
+		{"match-length", append(match(nil, 1<<32+100), 0x10, 'a')},
+		{"match-total", append(match(match(nil, 1<<30+100), 1<<30+100), 0)},
+		{"literal-total", append(match(match(nil, 1<<30), math.MaxInt32-3-1<<30), 0x40, 'a', 'a', 'a', 'a')},
+	}
+	for _, tt := range tests {
+		for name, conv := range lz4Converters {
+			// A non-empty dst, as when the caller writes the S2 block header first.
+			_, n, err := conv(make([]byte, 1, 4<<10), tt.src)
+			if err == nil && n <= math.MaxInt32 {
+				t.Errorf("%s/%s: got %d, want an error or more than MaxInt32", tt.name, name, n)
+			}
+		}
+	}
+}
+
+// TestLZ4Converter_EmptyDst checks that a destination with no spare capacity,
+// including a nil one, is reported as too small instead of crashing in the
+// assembly.
+func TestLZ4Converter_EmptyDst(t *testing.T) {
+	data := bytes.Repeat([]byte("hello world "), 20)
+	lz4Data := make([]byte, lz4ref.CompressBlockBound(len(data)))
+	n, err := lz4ref.CompressBlock(data, lz4Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lz4Data = lz4Data[:n]
+	fns := map[string]func(dst, src []byte) ([]byte, int, error){
+		"LZ4":           (&LZ4Converter{}).ConvertBlock,
+		"LZ4Snappy":     (&LZ4Converter{}).ConvertBlockSnappy,
+		"LZ4-Go":        (&LZ4Converter{noAsm: true}).ConvertBlock,
+		"LZ4Snappy-Go":  (&LZ4Converter{noAsm: true}).ConvertBlockSnappy,
+		"LZ4s":          (&LZ4sConverter{}).ConvertBlock,
+		"LZ4sSnappy":    (&LZ4sConverter{}).ConvertBlockSnappy,
+		"LZ4s-Go":       (&LZ4sConverter{noAsm: true}).ConvertBlock,
+		"LZ4sSnappy-Go": (&LZ4sConverter{noAsm: true}).ConvertBlockSnappy,
+	}
+	for name, fn := range fns {
+		for dstName, dst := range map[string][]byte{"nil": nil, "empty": make([]byte, 0), "full": make([]byte, 10)} {
+			t.Run(name+"/"+dstName, func(t *testing.T) {
+				out, sz, err := fn(dst, lz4Data)
+				if err != ErrDstTooSmall {
+					t.Fatalf("got out=%d sz=%d err=%v, want ErrDstTooSmall", len(out), sz, err)
+				}
+			})
+			// an empty block (a single 0x00 token) needs no room and converts to nothing
+			t.Run(name+"/"+dstName+"/empty-block", func(t *testing.T) {
+				out, sz, err := fn(dst, []byte{0})
+				if err != nil || sz != 0 || len(out) != len(dst) {
+					t.Fatalf("got out=%d sz=%d err=%v, want the unchanged dst and no error", len(out), sz, err)
+				}
+			})
+		}
+	}
 }

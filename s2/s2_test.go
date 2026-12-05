@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/snissn/compress/internal/silesiatest"
 	"github.com/snissn/compress/internal/snapref"
 	"github.com/snissn/compress/zip"
 	"github.com/snissn/compress/zstd"
@@ -227,6 +228,15 @@ func TestInvalidVarint(t *testing.T) {
 		// varint] (up to a maximum of 2^32 - 1)".
 		"valid varint (as uint64), but value overflows uint32",
 		"\x80\x80\x80\x80\x10",
+	}, {
+		// 8-byte overlong varint encoding value 4. The format spec limits
+		// the varint preamble to 5 bytes. binary.Uvarint accepts up to 10
+		// bytes so this decodes to a valid uint32 value (4), but the
+		// overlong encoding must be rejected.
+		"overlong varint (8 bytes encoding value 4), exceeds 5-byte max",
+		"\x84\x80\x80\x80\x80\x80\x80\x00" +
+			"\x00\x00\x00\x00\x00\x00\x00" +
+			"\x30",
 	}}
 
 	for _, tc := range testCases {
@@ -2266,6 +2276,65 @@ func BenchmarkEncodeBlockParallel(b *testing.B) {
 	for i := range testFiles {
 		b.Run(fmt.Sprint(i, "-", testFiles[i].label), func(b *testing.B) {
 			benchFile(b, i, false)
+		})
+	}
+}
+
+// TestSilesiaRoundTrip round-trips the Silesia corpus through the block
+// encoders and Decode, through Writer and Reader at each level, and through
+// the Snappy format in both directions against the reference implementation.
+func TestSilesiaRoundTrip(t *testing.T) {
+	in := silesiatest.Tar(t)
+	check := func(t *testing.T, got []byte, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, in) {
+			t.Fatal("output differs from input")
+		}
+	}
+	for _, e := range []struct {
+		name string
+		enc  func(dst, src []byte) []byte
+	}{
+		{"Encode", Encode},
+		{"EncodeBetter", EncodeBetter},
+		{"EncodeBest", EncodeBest},
+		{"EncodeSnappy", EncodeSnappy},
+	} {
+		t.Run("block/"+e.name, func(t *testing.T) {
+			got, err := Decode(nil, e.enc(nil, in))
+			check(t, got, err)
+		})
+	}
+	t.Run("snappy/reference-decode", func(t *testing.T) {
+		got, err := snapref.Decode(nil, EncodeSnappy(nil, in))
+		check(t, got, err)
+	})
+	t.Run("snappy/reference-encode", func(t *testing.T) {
+		got, err := Decode(nil, snapref.Encode(nil, in))
+		check(t, got, err)
+	})
+	for _, w := range []struct {
+		name string
+		opts []WriterOption
+	}{
+		{"default", nil},
+		{"better", []WriterOption{WriterBetterCompression()}},
+		{"best", []WriterOption{WriterBestCompression()}},
+	} {
+		t.Run("stream/"+w.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			enc := NewWriter(&buf, w.opts...)
+			if _, err := io.Copy(enc, bytes.NewReader(in)); err != nil {
+				t.Fatal(err)
+			}
+			if err := enc.Close(); err != nil {
+				t.Fatal(err)
+			}
+			got, err := io.ReadAll(NewReader(&buf))
+			check(t, got, err)
 		})
 	}
 }

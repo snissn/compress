@@ -1,8 +1,9 @@
 package main
 
-//go:generate go run gen.go -out ../encodeblock_amd64.s -stubs ../encodeblock_amd64.go -pkg=s2
-//go:generate gofmt -w ../encodeblock_amd64.go
-//go:generate go run cleanup.go ../encodeblock_amd64.s
+//go:generate go run gen.go -out ../encodeblock_amd64.s -stubs ../encodeblock_asm.go -pkg=s2
+//go:generate go run gen.go -out ../encodeblock.s -arch arm64 -arm64gen -pkg=s2
+//go:generate gofmt -w ../encodeblock_asm.go
+//go:generate go run cleanup.go ../encodeblock_amd64.s ../encodeblock_arm64.s
 
 import (
 	"flag"
@@ -12,14 +13,45 @@ import (
 	"runtime"
 	"strings"
 
-	. "github.com/mmcloughlin/avo/build"
-	"github.com/mmcloughlin/avo/buildtags"
-	. "github.com/mmcloughlin/avo/operand"
-	"github.com/mmcloughlin/avo/reg"
+	. "github.com/honeycombio/avo/build"
+	"github.com/honeycombio/avo/buildtags"
+	. "github.com/honeycombio/avo/operand"
+	"github.com/honeycombio/avo/reg"
 )
 
 // insert extra checks here and there.
 const debug = false
+
+// genArm64 emits the arm64 half. It is a separate run rather than a second
+// -arch on the amd64 one because the two differ in the assembler directives
+// they need: the GOAMD64 blocks below are meaningless on arm64, and the arm64
+// lowering refuses directives outright rather than trying to interpret them.
+// Keeping the amd64 pass unchanged is also what keeps its output identical.
+var genArm64 = flag.Bool("arm64gen", false, "emit the arm64 half, without the GOAMD64 directive blocks")
+
+// tzcnt emits a count-trailing-zeros over a value already known to be nonzero.
+//
+// TZCNT needs no GOAMD64 guard. Its encoding is BSF's with an F3 prefix, and
+// processors without the instruction ignore the prefix and execute BSF -- so
+// one encoding is correct everywhere, and the assembler-level choice this used
+// to make was never needed.
+//
+// The two differ only on a zero input, which cannot reach here: every caller
+// has already established that the value is nonzero. They also set flags
+// differently -- TZCNT takes ZF from the result and defines CF, BSF takes ZF
+// from the source -- which is unobservable here because all seventy call sites
+// are followed immediately by SARQ, which overwrites the flags without reading
+// them.
+//
+// On arm64 TZCNTQ lowers to RBIT+CLZ, exact even for a zero input.
+//
+// Relative cost, from the table this replaces:
+//
+//	2016 BMI   :TZCNT r64, r64   L: 0.57ns= 2.0c  T: 0.29ns= 1.00c
+//	 315 AMD64 :BSF   r64, r64   L: 0.88ns= 3.1c  T: 0.86ns= 3.00c
+func tzcnt(r reg.GPVirtual) {
+	TZCNTQ(r, r)
+}
 
 const (
 	limit14B = math.MaxUint32
@@ -33,19 +65,23 @@ const (
 
 func main() {
 	flag.Parse()
-	Constraint(buildtags.Not("appengine").ToConstraint())
-	Constraint(buildtags.Not("noasm").ToConstraint())
-	Constraint(buildtags.Term("gc").ToConstraint())
-	Constraint(buildtags.Not("noasm").ToConstraint())
+	ConstraintExpr("!noasm,gc")
 
-	// We need a function to add comments.
-	TEXT("_dummy_", 0, "func()")
-	Comment("#ifdef GOAMD64_v4")
-	Comment("#ifndef GOAMD64_v3")
-	Comment("#define GOAMD64_v3")
-	Comment("#endif")
-	Comment("#endif")
-	RET()
+	if !*genArm64 {
+		// The stubs are shared by both architectures.
+		Constraint(buildtags.Any(buildtags.Term("amd64"), buildtags.Term("arm64")))
+		// We need a function to add comments.
+		// Promoting v4 to v3 is an amd64 assembler concern; on arm64 the
+		// block is not just unnecessary, it is refused, since the lowering
+		// declines to interpret preprocessor directives at all.
+		TEXT("_dummy_", 0, "func()")
+		Comment("#ifdef GOAMD64_v4")
+		Comment("#ifndef GOAMD64_v3")
+		Comment("#define GOAMD64_v3")
+		Comment("#endif")
+		Comment("#endif")
+		RET()
+	}
 
 	o := options{
 		bmi1:         false,
@@ -508,7 +544,7 @@ func (o options) genEncodeBlockAsm(name string, tableBits, skipLog, hashBytes, m
 					JZ(LabelRef("repeat_as_copy_" + name))
 
 					// Emit as repeat...
-					o.emitRepeat("match_repeat_"+name, length, offsetVal, nil, dst, LabelRef("repeat_end_emit_"+name), false)
+					o.emitRepeat("match_repeat_"+name, length, offsetVal, nil, dst, nil, LabelRef("repeat_end_emit_"+name), false)
 
 					// Emit as copy instead...
 					Label("repeat_as_copy_" + name)
@@ -1215,7 +1251,7 @@ func (o options) genEncodeBetterBlockAsm(name string, lTableBits, sTableBits, sk
 				MOVL(repeatL, offsetVal)
 
 				// Emit as repeat...
-				o.emitRepeat("match_repeat_"+name, length, offsetVal, nil, dst, LabelRef("repeat_end_emit_"+name), false)
+				o.emitRepeat("match_repeat_"+name, length, offsetVal, nil, dst, nil, LabelRef("repeat_end_emit_"+name), false)
 
 				Label("repeat_end_emit_" + name)
 				// Store new dst and nextEmit
@@ -1424,7 +1460,7 @@ func (o options) genEncodeBetterBlockAsm(name string, lTableBits, sTableBits, sk
 				// length += 4
 				ADDL(U8(4), length.As32())
 				MOVL(s, nextEmitL) // nextEmit = s
-				o.emitRepeat("match_nolit_repeat_"+name, length, offset, nil, dst, LabelRef("match_nolit_emitcopy_end_"+name), false)
+				o.emitRepeat("match_nolit_repeat_"+name, length, offset, nil, dst, nil, LabelRef("match_nolit_emitcopy_end_"+name), false)
 			}
 		}
 		Label("match_nolit_emitcopy_end_" + name)
@@ -1958,7 +1994,7 @@ func (o options) genEmitRepeat() {
 	Load(Param("dst").Base(), dstBase)
 	Load(Param("offset"), offset)
 	Load(Param("length"), length)
-	o.emitRepeat("standalone", length, offset, retval, dstBase, LabelRef("gen_emit_repeat_end"), false)
+	o.emitRepeat("standalone", length, offset, retval, dstBase, nil, LabelRef("gen_emit_repeat_end"), false)
 	Label("gen_emit_repeat_end")
 	Store(retval, ReturnIndex(0))
 	RET()
@@ -1970,8 +2006,10 @@ func (o options) genEmitRepeat() {
 // retval can be nil.
 // Will jump to end label when finished.
 // Uses 1 GP register.
+// dstLimit is optional. If set, each extra chunk of a repeat longer than
+// 24 bits checks if dstLimit is reached and jumps to "end" without emitting the rest.
 // longer indicates we know match will be > 12
-func (o options) emitRepeat(name string, length reg.GPVirtual, offset reg.GPVirtual, retval reg.GPVirtual, dstBase reg.GPVirtual, end LabelRef, longer bool) {
+func (o options) emitRepeat(name string, length reg.GPVirtual, offset reg.GPVirtual, retval reg.GPVirtual, dstBase, dstLimit reg.GPVirtual, end LabelRef, longer bool) {
 	Comment("emitRepeat")
 	if longer {
 		// Skip initial length tests
@@ -2020,6 +2058,10 @@ func (o options) emitRepeat(name string, length reg.GPVirtual, offset reg.GPVirt
 		}
 		if retval != nil {
 			ADDQ(U8(5), retval)
+		}
+		if dstLimit != nil {
+			CMPQ(dstBase, dstLimit)
+			JAE(end)
 		}
 		JMP(LabelRef("emit_repeat_again_" + name))
 	} else {
@@ -2225,7 +2267,7 @@ func (o options) emitCopy(name string, length, offset, retval, dstBase, dstLimit
 		//	return 5 + emitRepeat(dst[5:], offset, length)
 		// Inline call to emitRepeat. Will jump to end
 		if !o.snappy {
-			o.emitRepeat(name+"_emit_copy", length, offset, retval, dstBase, end, false)
+			o.emitRepeat(name+"_emit_copy", length, offset, retval, dstBase, dstLimit, end, false)
 		} else {
 			checkDst(dstBase)
 			JMP(LabelRef("four_bytes_loop_back_" + name))
@@ -2293,7 +2335,7 @@ func (o options) emitCopy(name string, length, offset, retval, dstBase, dstLimit
 		ADDQ(U8(2), dstBase)       // dst += 2
 		SUBL(U8(8), length.As32()) // length  -= 8
 		// emitRepeat(dst[2:], offset, length)
-		o.emitRepeat(name+"_emit_copy_short_2b", length, offset, retval, dstBase, end, true)
+		o.emitRepeat(name+"_emit_copy_short_2b", length, offset, retval, dstBase, dstLimit, end, true)
 
 		Label("long_offset_short_" + name)
 	}
@@ -2319,7 +2361,7 @@ func (o options) emitCopy(name string, length, offset, retval, dstBase, dstLimit
 	}
 	// Inline call to emitRepeat. Will jump to end
 	if !o.snappy {
-		o.emitRepeat(name+"_emit_copy_short", length, offset, retval, dstBase, end, false)
+		o.emitRepeat(name+"_emit_copy_short", length, offset, retval, dstBase, dstLimit, end, false)
 	} else {
 		checkDst(dstBase)
 		JMP(LabelRef("two_byte_offset_" + name))
@@ -2518,6 +2560,44 @@ func (o options) genMemMoveLong(name string, dst, src, length reg.GPVirtual, end
 		CMPQ(length, U8(64))
 		JAE(ok)
 	})
+
+	if *genArm64 {
+		// Same 32 bytes per iteration, without the flag trick. The loop below
+		// branches on JA after a DECQ, reading the carry that the SUBQ two
+		// instructions earlier left: x86 DECQ deliberately preserves CF, and
+		// the arm64 SUBS it lowers to does not. Here the branch reads a CMPQ
+		// that immediately precedes it.
+		//
+		// Dropping the destination-alignment attempt takes the head/tail
+		// snapshot with it, which is only safe because every caller that
+		// reaches this copies literals between two distinct buffers. The
+		// alignment was tuned for x86 write buffers in any case.
+		srcPos, dstPos, remain := GP64(), GP64(), GP64()
+		Xa, Xb := XMM(), XMM()
+		MOVQ(src, srcPos)
+		MOVQ(dst, dstPos)
+		MOVQ(length, remain)
+
+		Label(name + "big_loop_back")
+		MOVOU(Mem{Base: srcPos}, Xa)
+		MOVOU(Mem{Base: srcPos, Disp: 16}, Xb)
+		MOVOU(Xa, Mem{Base: dstPos})
+		MOVOU(Xb, Mem{Base: dstPos, Disp: 16})
+		ADDQ(U8(32), srcPos)
+		ADDQ(U8(32), dstPos)
+		SUBQ(U8(32), remain)
+		CMPQ(remain, U8(32))
+		JAE(LabelRef(name + "big_loop_back"))
+
+		// Under 32 bytes are left; lay the final 32 over what the loop wrote.
+		// length >= 64, so this stays in bounds.
+		MOVOU(Mem{Base: src, Disp: -32, Index: length, Scale: 1}, Xa)
+		MOVOU(Mem{Base: src, Disp: -16, Index: length, Scale: 1}, Xb)
+		MOVOU(Xa, Mem{Base: dst, Disp: -32, Index: length, Scale: 1})
+		MOVOU(Xb, Mem{Base: dst, Disp: -16, Index: length, Scale: 1})
+		JMP(end)
+		return
+	}
 
 	// These are disabled.
 	// AVX is ever so slightly faster, but it is disabled for simplicity.
@@ -2802,13 +2882,7 @@ func (o options) matchLen(name string, a, b, len reg.GPVirtual, end LabelRef) re
 
 	Label("matchlen_bsf_16" + name)
 	// Not all match.
-	Comment("#ifdef GOAMD64_v3")
-	// 2016 BMI                 :TZCNT r64, r64                        L:   0.57ns=  2.0c  T:   0.29ns=  1.00c
-	//  315 AMD64               :BSF r64, r64                          L:   0.88ns=  3.1c  T:   0.86ns=  3.00c
-	TZCNTQ(tmp2, tmp2)
-	Comment("#else")
-	BSFQ(tmp2, tmp2)
-	Comment("#endif")
+	tzcnt(tmp2)
 
 	SARQ(U8(3), tmp2)
 	LEAL(Mem{Base: matched, Index: tmp2, Scale: 1, Disp: 8}, matched)
@@ -2827,13 +2901,7 @@ func (o options) matchLen(name string, a, b, len reg.GPVirtual, end LabelRef) re
 	Label("matchlen_bsf_8_" + name)
 
 	// Not all match.
-	Comment("#ifdef GOAMD64_v3")
-	// 2016 BMI                 :TZCNT r64, r64                        L:   0.57ns=  2.0c  T:   0.29ns=  1.00c
-	//  315 AMD64               :BSF r64, r64                          L:   0.88ns=  3.1c  T:   0.86ns=  3.00c
-	TZCNTQ(tmp, tmp)
-	Comment("#else")
-	BSFQ(tmp, tmp)
-	Comment("#endif")
+	tzcnt(tmp)
 
 	SARQ(U8(3), tmp)
 	LEAL(Mem{Base: matched, Index: tmp, Scale: 1}, matched)
@@ -2958,6 +3026,12 @@ func (o options) cvtLZ4BlockAsm(lz4s bool) {
 	srcEnd, dstEnd := GP64(), GP64()
 	LEAQ(Mem{Base: src, Index: srcLen, Scale: 1, Disp: 0}, srcEnd)
 	LEAQ(Mem{Base: dst, Index: dstLen, Scale: 1, Disp: -o.outputMargin}, dstEnd)
+	litEnd := dstEnd
+	if !o.snappy {
+		// Leave room for a 5-byte literal header and an 8-byte copy.
+		litEnd = GP64()
+		LEAQ(Mem{Base: dstEnd, Disp: -4}, litEnd)
+	}
 	lastOffset := GP64()
 	if !o.snappy {
 		XORQ(lastOffset, lastOffset)
@@ -3022,13 +3096,30 @@ func (o options) cvtLZ4BlockAsm(lz4s bool) {
 	TESTQ(ll, ll)
 	JZ(LabelRef(name + "lits_done"))
 	{
-		dstEnd := GP64()
-		LEAQ(Mem{Base: dst, Index: ll, Scale: 1}, dstEnd)
-		checkDst(dstEnd)
-		o.outputMargin++
+		litDstEnd := GP64()
+		LEAQ(Mem{Base: dst, Index: ll, Scale: 1}, litDstEnd)
+		CMPQ(litDstEnd, litEnd)
+		JAE(LabelRef(name + "dstfull"))
 		ADDQ(ll, retval)
+		// With output margin short literals are moved as 8 bytes, reading
+		// past their end. Exact moves are around 10% slower on real data,
+		// since their sizes are hard to predict, so only use them when
+		// that would read past src.
+		litLimit := GP64()
+		LEAQ(Mem{Base: src, Disp: 8}, litLimit)
+		CMPQ(litLimit, srcEnd)
+		JA(LabelRef(name + "lits_tail"))
+		o.outputMargin++
 		o.emitLiteral(strings.TrimRight(name, "_"), ll, nil, dst, src, LabelRef(name+"lits_emit_done"), true)
 		o.outputMargin--
+
+		Label(name + "lits_tail")
+		// Since we may be at the end of source,
+		// we cannot have output margin.
+		x := o.outputMargin
+		o.outputMargin = 0
+		o.emitLiteral(strings.TrimRight(name, "_")+"_tail", ll, nil, dst, src, LabelRef(name+"lits_emit_done"), true)
+		o.outputMargin = x
 		Label(name + "lits_emit_done")
 		MOVQ(endLits, src)
 	}
@@ -3102,7 +3193,7 @@ func (o options) cvtLZ4BlockAsm(lz4s bool) {
 		// Offsets can only be 16 bits
 		{
 			// emitRepeat16(dst[d:], offset, ml)
-			o.emitRepeat("lz4_s2", ml, offset, nil, dst, LabelRef(name+"loop"), false)
+			o.emitRepeat("lz4_s2", ml, offset, nil, dst, dstEnd, LabelRef(name+"loop"), false)
 		}
 	}
 	Label(name + "docopy")

@@ -1,8 +1,10 @@
 package gzhttp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -13,10 +15,12 @@ import (
 	"net/textproto"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/snissn/compress/flate"
 	"github.com/snissn/compress/gzip"
 	"github.com/snissn/compress/zstd"
 )
@@ -43,6 +47,10 @@ func TestParseEncodings(t *testing.T) {
 
 		"gzip;q=0.5;level=6":     {"gzip": 0.5},
 		"gzip;q=0.3;level=6;x=y": {"gzip": 0.3},
+
+		"gzip;Q=0.5":     {"gzip": 0.5},
+		"GZIP;Q=0.7":     {"gzip": 0.7},
+		"gzip;Q=0.4;x=y": {"gzip": 0.4},
 	}
 
 	for eg, exp := range examples {
@@ -176,6 +184,44 @@ func TestGzipHandlerRangeReply(t *testing.T) {
 	assertEqual(t, testBody, resp.Body.Bytes())
 }
 
+// A 206 response is a part of the representation and must not be compressed,
+// also when it has no Content-Range header (the multipart/byteranges answer to
+// a request for several ranges).
+func TestGzipHandlerPartialContentNoRangeHeader(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(w http.ResponseWriter)
+	}{
+		{"write", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(testBody)
+		}},
+		{"flush", func(w http.ResponseWriter) {
+			w.WriteHeader(http.StatusPartialContent)
+			w.Write(testBody[:100])
+			w.(http.Flusher).Flush()
+			w.Write(testBody[100:])
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "multipart/byteranges; boundary=b")
+				tt.write(w)
+			}))
+			req, _ := http.NewRequest("GET", "/", nil)
+			req.Header.Set("Accept-Encoding", "gzip")
+
+			resp := httptest.NewRecorder()
+			handler.ServeHTTP(resp, req)
+			res := resp.Result()
+			assertEqual(t, http.StatusPartialContent, res.StatusCode)
+			assertEqual(t, "", res.Header.Get("Content-Encoding"))
+			assertEqual(t, testBody, resp.Body.Bytes())
+		})
+	}
+}
+
 func TestGzipHandlerAcceptRange(t *testing.T) {
 	handler := GzipHandler(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +276,7 @@ func TestGzipHandlerSuffixETag(t *testing.T) {
 
 	handlerWithETag := wrapper(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("ETag", `W/"1234"`)
+			w.Header().Set("Etag", `W/"1234"`)
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(testBody))
 		}))
@@ -251,7 +297,7 @@ func TestGzipHandlerSuffixETag(t *testing.T) {
 	resWithEtag := respWithEtag.Result()
 	assertEqual(t, 200, resWithEtag.StatusCode)
 	assertEqual(t, "gzip", resWithEtag.Header.Get("Content-Encoding"))
-	assertEqual(t, `W/"1234-gzip"`, resWithEtag.Header.Get("ETag"))
+	assertEqual(t, `W/"1234-gzip"`, resWithEtag.Header.Get("Etag"))
 	zr, err := gzip.NewReader(resWithEtag.Body)
 	assertNil(t, err)
 	got, err := io.ReadAll(zr)
@@ -261,7 +307,7 @@ func TestGzipHandlerSuffixETag(t *testing.T) {
 	resWithoutEtag := respWithoutEtag.Result()
 	assertEqual(t, 200, resWithoutEtag.StatusCode)
 	assertEqual(t, "gzip", resWithoutEtag.Header.Get("Content-Encoding"))
-	assertEqual(t, "", resWithoutEtag.Header.Get("ETag"))
+	assertEqual(t, "", resWithoutEtag.Header.Get("Etag"))
 	zr, err = gzip.NewReader(resWithoutEtag.Body)
 	assertNil(t, err)
 	got, err = io.ReadAll(zr)
@@ -275,13 +321,13 @@ func TestGzipHandlerDropETag(t *testing.T) {
 
 	handlerCompressed := wrapper(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("ETag", `W/"1234"`)
+			w.Header().Set("Etag", `W/"1234"`)
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(testBody))
 		}))
 	handlerUncompressed := wrapper(
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("ETag", `W/"1234"`)
+			w.Header().Set("Etag", `W/"1234"`)
 			w.Header().Set(HeaderNoCompression, "true")
 			w.WriteHeader(http.StatusOK)
 			w.Write([]byte(testBody))
@@ -298,7 +344,7 @@ func TestGzipHandlerDropETag(t *testing.T) {
 	resCompressed := respCompressed.Result()
 	assertEqual(t, 200, resCompressed.StatusCode)
 	assertEqual(t, "gzip", resCompressed.Header.Get("Content-Encoding"))
-	assertEqual(t, "", resCompressed.Header.Get("ETag"))
+	assertEqual(t, "", resCompressed.Header.Get("Etag"))
 	zr, err := gzip.NewReader(resCompressed.Body)
 	assertNil(t, err)
 	got, err := io.ReadAll(zr)
@@ -308,7 +354,7 @@ func TestGzipHandlerDropETag(t *testing.T) {
 	resUncompressed := respUncompressed.Result()
 	assertEqual(t, 200, resUncompressed.StatusCode)
 	assertEqual(t, "", resUncompressed.Header.Get("Content-Encoding"))
-	assertEqual(t, `W/"1234"`, resUncompressed.Header.Get("ETag"))
+	assertEqual(t, `W/"1234"`, resUncompressed.Header.Get("Etag"))
 	got, err = io.ReadAll(resUncompressed.Body)
 	assertNil(t, err)
 	assertEqual(t, testBody, got)
@@ -333,7 +379,7 @@ func TestSuffixETagEncodingSpecific(t *testing.T) {
 			assertNil(t, err)
 
 			handler := wrapper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("ETag", `W/"1234"`)
+				w.Header().Set("Etag", `W/"1234"`)
 				w.Write(testBody)
 			}))
 
@@ -343,7 +389,7 @@ func TestSuffixETagEncodingSpecific(t *testing.T) {
 			handler.ServeHTTP(resp, req)
 
 			res := resp.Result()
-			assertEqual(t, tt.wantETag, res.Header.Get("ETag"))
+			assertEqual(t, tt.wantETag, res.Header.Get("Etag"))
 		})
 	}
 }
@@ -588,16 +634,7 @@ func TestGzipHandlerDoubleWriteHeader(t *testing.T) {
 	})
 
 	rec := httptest.NewRecorder()
-	// TODO: in Go1.7 httptest.NewRequest was introduced this should be used
-	// once 1.6 is not longer supported.
-	req := &http.Request{
-		Method:     "GET",
-		URL:        &url.URL{Path: "/"},
-		Proto:      "HTTP/1.1",
-		ProtoMinor: 1,
-		RemoteAddr: "192.0.2.1:1234",
-		Header:     make(http.Header),
-	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
 	wrapper.ServeHTTP(rec, req)
 	body, err := io.ReadAll(rec.Body)
@@ -762,6 +799,186 @@ func (m *mockRWCloseNotify) Write([]byte) (int, error) {
 
 func (m *mockRWCloseNotify) WriteHeader(int) {
 	panic("implement me")
+}
+
+// unwrapOnlyWriter exposes the wrapped writer only through Unwrap,
+// not through http.Flusher or http.Hijacker.
+type unwrapOnlyWriter struct {
+	http.ResponseWriter
+}
+
+func (u unwrapOnlyWriter) Unwrap() http.ResponseWriter {
+	return u.ResponseWriter
+}
+
+type hijackRecorder struct {
+	*httptest.ResponseRecorder
+	hijacked bool
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h.hijacked = true
+	return nil, nil, nil
+}
+
+// noFlushWriter supports neither flushing nor Unwrap.
+type noFlushWriter struct {
+	header http.Header
+	err    error
+}
+
+func (n *noFlushWriter) Header() http.Header {
+	return n.header
+}
+
+func (n *noFlushWriter) Write(b []byte) (int, error) {
+	if n.err != nil {
+		return 0, n.err
+	}
+	return len(b), nil
+}
+
+func (n *noFlushWriter) WriteHeader(int) {}
+
+func TestFlushThroughUnwrap(t *testing.T) {
+	tests := []struct {
+		name           string
+		acceptEncoding string
+		noCompression  bool
+		wantEncoding   string
+	}{
+		{name: "compressed", acceptEncoding: "gzip", wantEncoding: "gzip"},
+		{name: "plain", acceptEncoding: "gzip", noCompression: true},
+		{name: "no accept-encoding"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			flushed := false
+			handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.noCompression {
+					w.Header().Set(HeaderNoCompression, "1")
+				}
+				w.Write(testBody)
+				w.(http.Flusher).Flush()
+				flushed = rec.Flushed
+			}))
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set(acceptEncoding, tt.acceptEncoding)
+			handler.ServeHTTP(unwrapOnlyWriter{rec}, r)
+
+			assertEqual(t, true, flushed)
+			assertEqual(t, tt.wantEncoding, rec.Header().Get(contentEncoding))
+		})
+	}
+}
+
+func TestFlushError(t *testing.T) {
+	writeErr := errors.New("write failed")
+	tests := []struct {
+		name           string
+		acceptEncoding string
+		noCompression  bool
+		writeErr       error
+		wantErr        error
+	}{
+		{name: "compressed, not supported", acceptEncoding: "gzip", wantErr: http.ErrNotSupported},
+		{name: "plain, not supported", acceptEncoding: "gzip", noCompression: true, wantErr: http.ErrNotSupported},
+		{name: "no accept-encoding, not supported", wantErr: http.ErrNotSupported},
+		{name: "compressed, write error", acceptEncoding: "gzip", writeErr: writeErr, wantErr: writeErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var err error
+			handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.noCompression {
+					w.Header().Set(HeaderNoCompression, "1")
+				}
+				w.Write(testBody)
+				err = http.NewResponseController(w).Flush()
+			}))
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set(acceptEncoding, tt.acceptEncoding)
+			handler.ServeHTTP(&noFlushWriter{header: http.Header{}, err: tt.writeErr}, r)
+
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("want %v, got %v", tt.wantErr, err)
+			}
+		})
+	}
+}
+
+type flushErrorWriter struct {
+	noFlushWriter
+	flushErr error
+}
+
+func (w *flushErrorWriter) FlushError() error { return w.flushErr }
+
+func TestFlushErrorBufferedWrite(t *testing.T) {
+	writeErr := errors.New("buffered write failed")
+	flushErr := errors.New("flush failed")
+	tests := []struct {
+		name        string
+		encoding    string
+		contentType string
+		writeErr    error
+		flushErr    error
+		wantErr     error
+	}{
+		{"plain write error", "gzip", "image/jpeg", writeErr, nil, writeErr},
+		{"plain write error before flush error", "gzip", "image/jpeg", writeErr, flushErr, writeErr},
+		{"plain flush error", "gzip", "image/jpeg", nil, flushErr, flushErr},
+		{"plain success", "gzip", "image/jpeg", nil, nil, nil},
+		{"gzip write error", "gzip", "text/plain", writeErr, nil, writeErr},
+		{"zstd write error", "zstd", "text/plain", writeErr, nil, writeErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got error
+			handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set(contentType, tt.contentType)
+				n, err := w.Write(smallTestBody)
+				assertEqual(t, len(smallTestBody), n)
+				assertNil(t, err)
+				got = http.NewResponseController(w).Flush()
+			}))
+			r := httptest.NewRequest(http.MethodGet, "/", nil)
+			r.Header.Set(acceptEncoding, tt.encoding)
+			w := &flushErrorWriter{noFlushWriter: noFlushWriter{header: http.Header{}, err: tt.writeErr}, flushErr: tt.flushErr}
+			handler.ServeHTTP(w, r)
+			if !errors.Is(got, tt.wantErr) {
+				t.Fatalf("Flush: want %v, got %v", tt.wantErr, got)
+			}
+		})
+	}
+}
+
+func TestHijackThroughUnwrap(t *testing.T) {
+	rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder()}
+	handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _, err := w.(http.Hijacker).Hijack()
+		assertNil(t, err)
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set(acceptEncoding, "gzip")
+	handler.ServeHTTP(unwrapOnlyWriter{rec}, r)
+
+	assertEqual(t, true, rec.hijacked)
+}
+
+func TestHijackNotSupported(t *testing.T) {
+	var err error
+	handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _, err = w.(http.Hijacker).Hijack()
+	}))
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Header.Set(acceptEncoding, "gzip")
+	handler.ServeHTTP(unwrapOnlyWriter{httptest.NewRecorder()}, r)
+
+	if !errors.Is(err, http.ErrNotSupported) {
+		t.Fatalf("want %v, got %v", http.ErrNotSupported, err)
+	}
 }
 
 func TestIgnoreSubsequentWriteHeader(t *testing.T) {
@@ -1264,6 +1481,96 @@ func TestRandomJitter(t *testing.T) {
 	}
 	if !changed {
 		t.Errorf("no change after 9 attempts")
+	}
+}
+
+// TestRandomJitterBufferWriteSizeIndependent verifies that when jitterBuffer is
+// smaller than the internal write buffer (wantBuf = max(minSize, 512)), the
+// padding seed only hashes the first jitterBuffer bytes — not the entire
+// internal buffer — so output does not depend on Write() chunking (#1191).
+func TestRandomJitterBufferWriteSizeIndependent(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Header.Set("Accept-Encoding", "gzip")
+
+	rng := rand.New(rand.NewSource(1))
+	payload := make([]byte, 4096)
+	if _, err := io.ReadFull(rng, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// jitterBuffer=64 << wantBuf (max(minSize,512)=512). Before the fix, a
+	// single large Write hashed all 512 buffered bytes while byte-at-a-time
+	// Writes hashed only 64, producing different padding.
+	const jitterBuf = 64
+	for _, paranoid := range []bool{false, true} {
+		t.Run(fmt.Sprintf("paranoid=%v", paranoid), func(t *testing.T) {
+			wrapper, err := NewWrapper(RandomJitter(256, jitterBuf, paranoid), MinSize(10))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			serve := func(write func(http.ResponseWriter)) int {
+				h := wrapper(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					write(w)
+				}))
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, r)
+				body, err := io.ReadAll(rec.Result().Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return len(body)
+			}
+
+			oneShot := serve(func(w http.ResponseWriter) {
+				w.Write(payload)
+			})
+			chunked := serve(func(w http.ResponseWriter) {
+				for i := range payload {
+					w.Write([]byte{payload[i]})
+				}
+			})
+			// Large first chunk past jitterBuffer, then rest.
+			chunkedLarge := serve(func(w http.ResponseWriter) {
+				w.Write(payload[:1024])
+				w.Write(payload[1024:])
+			})
+
+			if oneShot != chunked {
+				t.Errorf("one-shot Write len %d != byte-at-a-time len %d", oneShot, chunked)
+			}
+			if oneShot != chunkedLarge {
+				t.Errorf("one-shot Write len %d != large-then-rest len %d", oneShot, chunkedLarge)
+			}
+
+			// Mutating only past jitterBuffer must not change padding length.
+			payload2 := bytes.Clone(payload)
+			payload2[jitterBuf]++
+			payload2[jitterBuf+100]++
+			mutated := serve(func(w http.ResponseWriter) {
+				w.Write(payload2)
+			})
+			if mutated != oneShot {
+				t.Errorf("mutating after jitterBuffer changed length: got %d, want %d", mutated, oneShot)
+			}
+
+			// Mutating within jitterBuffer should change padding (usually).
+			payload3 := bytes.Clone(payload)
+			changed := false
+			for i := range jitterBuf {
+				payload3[i]++
+				mutIn := serve(func(w http.ResponseWriter) {
+					w.Write(payload3)
+				})
+				if mutIn != oneShot {
+					changed = true
+					break
+				}
+			}
+			if !changed {
+				t.Error("mutating within jitterBuffer never changed padding length")
+			}
+		})
 	}
 }
 
@@ -1974,6 +2281,22 @@ func newTestHandlerLevel(body []byte, opts ...option) http.Handler {
 	}))
 }
 
+func TestGzipHandlerVaryReplacedByHandler(t *testing.T) {
+	handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Vary", "Cookie")
+		w.Write(testBody)
+	}))
+
+	req, _ := http.NewRequest("GET", "/whatever", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	res := resp.Result()
+
+	assertEqual(t, "gzip", res.Header.Get("Content-Encoding"))
+	assertEqual(t, []string{"Cookie", "Accept-Encoding"}, res.Header.Values("Vary"))
+}
+
 func TestGzipHandlerNilContentType(t *testing.T) {
 	// This just exists to provide something for GzipHandler to wrap.
 	handler := newTestHandler(testBody)
@@ -2182,6 +2505,7 @@ func TestSelectEncodingFunction(t *testing.T) {
 		{"zstd-disabled", "gzip, zstd", true, false, true, encodingGzip},
 		{"both-disabled", "gzip, zstd", false, false, true, encodingNone},
 		{"accepts-neither", "br", true, true, true, encodingNone},
+		{"wildcard-ignored-by-default", "*", true, true, true, encodingNone},
 	}
 
 	for _, tt := range tests {
@@ -2190,11 +2514,126 @@ func TestSelectEncodingFunction(t *testing.T) {
 			if tt.acceptEnc != "" {
 				req.Header.Set("Accept-Encoding", tt.acceptEnc)
 			}
-			got := selectEncoding(req, tt.gzipEnabled, tt.zstdEnabled, tt.preferZstd)
+			got := selectEncoding(req, tt.gzipEnabled, tt.zstdEnabled, tt.preferZstd, false)
 			if got != tt.want {
 				t.Errorf("selectEncoding() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestSelectEncodingAcceptWildcards(t *testing.T) {
+	tests := []struct {
+		name        string
+		acceptEnc   string
+		gzipEnabled bool
+		zstdEnabled bool
+		preferZstd  bool
+		want        encoding
+	}{
+		{"wildcard", "*", true, true, true, encodingZstd},
+		{"wildcard-prefer-gzip", "*", true, true, false, encodingGzip},
+		{"wildcard-gzip-only", "*", true, false, true, encodingGzip},
+		{"wildcard-refused", "*;q=0", true, true, true, encodingNone},
+		{"wildcard-explicit-refusal", "*, zstd;q=0", true, true, true, encodingGzip},
+		{"wildcard-explicit-refusal-first", "gzip;q=0, *", true, true, false, encodingZstd},
+		{"wildcard-lower-than-listed", "*;q=0.2, gzip;q=0.5", true, true, true, encodingGzip},
+		{"listed-without-wildcard", "gzip, zstd", true, true, true, encodingZstd},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, _ := http.NewRequest("GET", "/", nil)
+			req.Header.Set("Accept-Encoding", tt.acceptEnc)
+			got := selectEncoding(req, tt.gzipEnabled, tt.zstdEnabled, tt.preferZstd, true)
+			if got != tt.want {
+				t.Errorf("selectEncoding() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A client may split Accept-Encoding over several field lines, which means the
+// same as the comma list they join to (RFC 9110, section 5.3).
+func TestAcceptEncodingFieldLines(t *testing.T) {
+	tests := []struct {
+		name       string
+		lines      []string
+		preferZstd bool
+		want       encoding
+	}{
+		{"gzip-on-second-line", []string{"deflate", "gzip"}, true, encodingGzip},
+		{"zstd-on-second-line", []string{"br", "zstd"}, true, encodingZstd},
+		{"both-on-own-lines-prefers-zstd", []string{"gzip", "zstd"}, true, encodingZstd},
+		{"both-on-own-lines-prefers-gzip", []string{"gzip", "zstd"}, false, encodingGzip},
+		{"qvalue-on-later-line", []string{"gzip;q=0.5", "zstd;q=1.0"}, false, encodingZstd},
+		{"empty-first-line", []string{"", "gzip"}, true, encodingGzip},
+		{"accepts-neither", []string{"br", "deflate"}, true, encodingNone},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req, _ := http.NewRequest("GET", "/", nil)
+			for _, line := range tt.lines {
+				req.Header.Add("Accept-Encoding", line)
+			}
+			got := selectEncoding(req, true, true, tt.preferZstd, false)
+			if got != tt.want {
+				t.Errorf("selectEncoding() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestAcceptEncodingFieldLinesHandler checks that a response is compressed when
+// the supported coding is not on the first Accept-Encoding field line.
+func TestAcceptEncodingFieldLinesHandler(t *testing.T) {
+	handler := newTestHandler(testBody)
+
+	req, _ := http.NewRequest("GET", "/whatever", nil)
+	req.Header.Add("Accept-Encoding", "deflate")
+	req.Header.Add("Accept-Encoding", "gzip")
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+
+	assertEqual(t, "gzip", res.Header().Get("Content-Encoding"))
+	zr, err := gzip.NewReader(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, testBody) {
+		t.Error("decompressed body differs from the original")
+	}
+}
+
+func TestAcceptWildcardsOption(t *testing.T) {
+	body := strings.Repeat("hello world ", 200)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(body))
+	})
+	for _, tc := range []struct {
+		opts []option
+		want string
+	}{
+		{nil, ""},
+		{[]option{AcceptWildcards(true)}, "zstd"},
+		{[]option{AcceptWildcards(true), PreferZstd(false)}, "gzip"},
+	} {
+		wrap, err := NewWrapper(tc.opts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest("GET", "/", nil)
+		req.Header.Set("Accept-Encoding", "*")
+		rec := httptest.NewRecorder()
+		wrap(h).ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != tc.want {
+			t.Errorf("Content-Encoding = %q, want %q", got, tc.want)
+		}
 	}
 }
 
@@ -2442,5 +2881,229 @@ func TestContentTypeDetectWithJitter(t *testing.T) {
 
 			assertEqual(t, "text/html; charset=utf-8", resp.Header().Get("Content-Type"))
 		})
+	}
+}
+
+// A Content-Encoding list is in the order the codings were applied, so a
+// decoder may only remove the last one. Each case below encodes testBody with
+// exactly the codings it declares, and the handler decodes whatever is left,
+// so a pass means the payload survived the round trip byte for byte.
+func TestRequestContentEncodingOrder(t *testing.T) {
+	encode := func(t *testing.T, coding string, b []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		switch coding {
+		case "gzip":
+			w := gzip.NewWriter(&buf)
+			if _, err := w.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		case "deflate":
+			w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write(b); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatalf("unknown coding %q", coding)
+		}
+		return buf.Bytes()
+	}
+	decode := func(t *testing.T, coding string, b []byte) []byte {
+		t.Helper()
+		switch coding {
+		case "gzip":
+			zr, err := gzip.NewReader(bytes.NewReader(b))
+			if err != nil {
+				t.Fatalf("gzip.NewReader: %v", err)
+			}
+			out, err := io.ReadAll(zr)
+			if err != nil {
+				t.Fatalf("gzip read: %v", err)
+			}
+			return out
+		case "deflate":
+			out, err := io.ReadAll(flate.NewReader(bytes.NewReader(b)))
+			if err != nil {
+				t.Fatalf("flate read: %v", err)
+			}
+			return out
+		}
+		t.Fatalf("unknown coding %q", coding)
+		return nil
+	}
+
+	for _, tc := range []struct {
+		name string
+		// sent is one entry per Content-Encoding field line; a line may itself
+		// hold a comma list. Both spellings mean the same list.
+		sent    []string
+		applied []string
+		wantCE  []string
+	}{
+		{"single gzip", []string{"gzip"}, []string{"gzip"}, nil},
+		{"gzip twice", []string{"gzip, gzip"}, []string{"gzip", "gzip"}, []string{"gzip"}},
+		{"gzip outermost", []string{"deflate, gzip"}, []string{"deflate", "gzip"}, []string{"deflate"}},
+		{"gzip not outermost", []string{"gzip, deflate"}, []string{"gzip", "deflate"}, []string{"gzip, deflate"}},
+		{"three codings", []string{"deflate, gzip, gzip"}, []string{"deflate", "gzip", "gzip"}, []string{"deflate, gzip"}},
+		{"split lines, gzip outermost", []string{"deflate", "gzip"}, []string{"deflate", "gzip"}, []string{"deflate"}},
+		{"split lines, gzip not outermost", []string{"gzip", "deflate"}, []string{"gzip", "deflate"}, []string{"gzip", "deflate"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := testBody
+			for _, coding := range tc.applied {
+				body = encode(t, coding, body)
+			}
+
+			var gotCE []string
+			var gotBody []byte
+			var gotLen int64
+			var gotCL string
+			var readErr error
+			wrapper, err := NewWrapper(AllowCompressedRequests(true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := wrapper(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotCE = r.Header.Values("Content-Encoding")
+				gotLen, gotCL = r.ContentLength, r.Header.Get("Content-Length")
+				gotBody, readErr = io.ReadAll(r.Body)
+			}))
+
+			req, _ := http.NewRequest("POST", "/whatever", bytes.NewReader(body))
+			for _, line := range tc.sent {
+				req.Header.Add("Content-Encoding", line)
+			}
+			req.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			handler.ServeHTTP(httptest.NewRecorder(), req)
+			if readErr != nil {
+				t.Fatalf("reading the request body: %v", readErr)
+			}
+			assertEqual(t, tc.wantCE, gotCE)
+
+			// A decoded body has no known length; one passed through keeps its own.
+			wantLen, wantCL := int64(len(body)), strconv.Itoa(len(body))
+			if tc.applied[len(tc.applied)-1] == "gzip" {
+				wantLen, wantCL = -1, ""
+			}
+			assertEqual(t, wantLen, gotLen)
+			assertEqual(t, wantCL, gotCL)
+
+			// Undo what the handler was told is still applied, outermost first.
+			var left []string
+			for _, line := range gotCE {
+				for coding := range strings.SplitSeq(line, ",") {
+					left = append(left, strings.TrimSpace(coding))
+				}
+			}
+			for _, l := range slices.Backward(left) {
+				gotBody = decode(t, l, gotBody)
+			}
+			assertEqual(t, testBody, gotBody)
+		})
+	}
+}
+
+// A buffered write must commit the same status as an immediate net/http write.
+func TestWriteCommitsStatus(t *testing.T) {
+	for _, encoding := range []string{"identity", "gzip", "zstd"} {
+		for _, size := range []int{0, 3, DefaultMinSize + 1} {
+			for _, initial := range []int{0, http.StatusCreated} {
+				t.Run(fmt.Sprintf("%s/size=%d/status=%d", encoding, size, initial), func(t *testing.T) {
+					body := strings.Repeat("x", size)
+					handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						if initial != 0 {
+							w.WriteHeader(initial)
+						}
+						if _, err := io.WriteString(w, body); err != nil {
+							t.Fatal(err)
+						}
+						w.WriteHeader(http.StatusInternalServerError)
+					}))
+					r := httptest.NewRequest(http.MethodGet, "/", nil)
+					r.Header.Set(acceptEncoding, encoding)
+					w := httptest.NewRecorder()
+					handler.ServeHTTP(w, r)
+					want := initial
+					if want == 0 {
+						want = http.StatusOK
+					}
+					assertEqual(t, want, w.Result().StatusCode)
+					var reader io.Reader = w.Body
+					switch w.Header().Get(contentEncoding) {
+					case "gzip":
+						gz, err := gzip.NewReader(w.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer gz.Close()
+						reader = gz
+					case "zstd":
+						zr, err := zstd.NewReader(w.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defer zr.Close()
+						reader = zr
+					}
+					got, err := io.ReadAll(reader)
+					if err != nil {
+						t.Fatal(err)
+					}
+					assertEqual(t, body, string(got))
+				})
+			}
+		}
+	}
+}
+
+type statusRecordingWriter struct {
+	*httptest.ResponseRecorder
+	statuses []int
+}
+
+func (w *statusRecordingWriter) WriteHeader(code int) {
+	w.statuses = append(w.statuses, code)
+	if code >= 200 {
+		w.ResponseRecorder.WriteHeader(code)
+	}
+}
+
+func TestWriteHeaderAfterFinalStatus(t *testing.T) {
+	for _, encoding := range []string{"gzip", "zstd"} {
+		for _, size := range []int{0, 3, DefaultMinSize + 1} {
+			for _, explicit := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/size=%d/explicit=%t", encoding, size, explicit), func(t *testing.T) {
+					handler := GzipHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						w.WriteHeader(http.StatusEarlyHints)
+						if explicit {
+							w.WriteHeader(http.StatusCreated)
+						}
+						if _, err := io.WriteString(w, strings.Repeat("x", size)); err != nil {
+							t.Fatal(err)
+						}
+						w.WriteHeader(http.StatusProcessing)
+						w.WriteHeader(http.StatusInternalServerError)
+					}))
+					r := httptest.NewRequest(http.MethodGet, "/", nil)
+					r.Header.Set(acceptEncoding, encoding)
+					w := &statusRecordingWriter{ResponseRecorder: httptest.NewRecorder()}
+					handler.ServeHTTP(w, r)
+					want := http.StatusOK
+					if explicit {
+						want = http.StatusCreated
+					}
+					assertEqual(t, []int{http.StatusEarlyHints, want}, w.statuses)
+				})
+			}
+		}
 	}
 }

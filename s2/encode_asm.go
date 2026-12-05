@@ -1,5 +1,4 @@
-//go:build !appengine && !noasm && gc
-// +build !appengine,!noasm,gc
+//go:build (amd64 || arm64) && !noasm && gc
 
 package s2
 
@@ -9,7 +8,7 @@ import (
 	"github.com/snissn/compress/internal/race"
 )
 
-const hasAmd64Asm = true
+const hasAsm = true
 
 var encPools [4]sync.Pool
 

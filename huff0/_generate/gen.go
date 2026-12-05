@@ -1,103 +1,54 @@
 package main
 
-//go:generate go run gen.go -out ../decompress_amd64.s -pkg=huff0
+//go:generate go run gen.go -out ../decompress.s -arch amd64,arm64 -arm64-promote-stack-slots -pkg=huff0
 //go:generate gofmt -w ../decompress_amd64.go
 
 import (
 	"flag"
 	"fmt"
-	"strconv"
+	mbits "math/bits"
 
 	_ "github.com/snissn/compress"
 
-	. "github.com/mmcloughlin/avo/build"
-	"github.com/mmcloughlin/avo/gotypes"
-	. "github.com/mmcloughlin/avo/operand"
-	"github.com/mmcloughlin/avo/reg"
+	. "github.com/honeycombio/avo/build"
+	. "github.com/honeycombio/avo/operand"
+	"github.com/honeycombio/avo/reg"
 )
 
 func main() {
 	flag.Parse()
 
-	ConstraintExpr("amd64,!appengine,!noasm,gc")
+	ConstraintExpr("!noasm,gc")
 
 	{
 		decompress := decompress4x{}
-		decompress.generateProcedure("decompress4x_main_loop_amd64")
-		decompress.generateProcedure4x8bit("decompress4x_8b_main_loop_amd64")
+		decompress.generateProcedure("decompress4x_main_loop_amd64", fastSymbols)
+		decompress.generateProcedure("decompress4x_8b_main_loop_amd64", fast8bSymbols)
+		decompress.generateProcedure("decompress4x_4b_main_loop_amd64", fast4bSymbols)
+
+		decompress.bmi2 = true
+		decompress.generateProcedure("decompress4x_main_loop_bmi2", fastSymbols)
+		decompress.generateProcedure("decompress4x_8b_main_loop_bmi2", fast8bSymbols)
+		decompress.generateProcedure("decompress4x_4b_main_loop_bmi2", fast4bSymbols)
 	}
 
 	{
 		decompress := decompress1x{}
-		decompress.generateProcedure("decompress1x_main_loop_amd64")
+		decompress.generateProcedure("decompress1x_main_loop_amd64", fastSymbols)
+		decompress.generateProcedure("decompress1x_8b_main_loop_amd64", fast8bSymbols)
+		decompress.generateProcedure("decompress1x_4b_main_loop_amd64", fast4bSymbols)
 
 		decompress.bmi2 = true
-		decompress.generateProcedure("decompress1x_main_loop_bmi2")
+		decompress.generateProcedure("decompress1x_main_loop_bmi2", fastSymbols)
+		decompress.generateProcedure("decompress1x_8b_main_loop_bmi2", fast8bSymbols)
+		decompress.generateProcedure("decompress1x_4b_main_loop_bmi2", fast4bSymbols)
 	}
 
 	Generate()
 }
 
 type decompress4x struct {
-}
-
-func (d decompress4x) generateProcedure(name string) {
-	Package("github.com/snissn/compress/huff0")
-	TEXT(name, 0, "func(ctx* decompress4xContext)")
-	Doc(name+" is an x86 assembler implementation of Decompress4X when tablelog > 8.decodes a sequence", "")
-	Pragma("noescape")
-
-	exhausted := GP8()
-	buffer := GP64()
-	limit := GP64()
-
-	peekBits := GP64()
-	dstEvery := GP64()
-	table := GP64()
-
-	br := GP64()
-
-	Comment("Preload values")
-	{
-		ctx := Dereference(Param("ctx"))
-		Load(ctx.Field("peekBits"), peekBits)
-		Load(ctx.Field("out"), buffer)
-		Load(ctx.Field("limit"), limit)
-		Load(ctx.Field("dstEvery"), dstEvery)
-		Load(ctx.Field("tbl"), table)
-		Load(ctx.Field("pbr"), br)
-	}
-
-	Comment("Main loop")
-	Label("main_loop")
-
-	// Check if we have space. We could zero exhausted outside the loop,
-	// but doing it here is a hint to the CPU that there's no dependency
-	// on the previous iteration's value.
-	XORL(exhausted.As32(), exhausted.As32())
-	CMPQ(buffer, limit)
-	SETGE(exhausted.As8())
-	d.decodeTwoValues(0, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeTwoValues(1, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeTwoValues(2, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeTwoValues(3, br, peekBits, table, buffer, dstEvery, exhausted)
-
-	ADDQ(U8(2), buffer) // off += 2
-
-	TESTB(exhausted, exhausted) // any br[i].ofs < 4?
-	JZ(LabelRef("main_loop"))
-
-	{
-		ctx := Dereference(Param("ctx"))
-		ctxout, _ := ctx.Field("out").Resolve()
-		decoded := buffer
-		SUBQ(ctxout.Addr, decoded)
-		SHLQ(U8(2), decoded) // decoded *= 4
-
-		Store(decoded, ctx.Field("decoded"))
-	}
-
-	RET()
+	bmi2 bool
 }
 
 // TODO [wmu]: I believe it's doable in avo, but can't figure out how to deal
@@ -108,399 +59,432 @@ const bitReader_value = bitReader_off + 8
 const bitReader_bitsRead = bitReader_value + 8
 const bitReader__size = bitReader_bitsRead + 8
 
-func (d decompress4x) decodeTwoValues(id int, br, peekBits, table, buffer, dstEvery, exhausted reg.GPVirtual) {
-	brValue, brBitsRead := d.fillFast32(id, 32, br, exhausted)
+// Symbols decoded from a stream between reloads (4X) or refills (1X). The bit container holds
+// a sentinel bit just below the unread bits, so the consumed count is its
+// trailing zero count and no separate bitsRead register is needed. A reload
+// leaves at most 7 consumed bits, so n symbols of at most b bits each need
+// 7+n*b <= 63 for the sentinel to survive and 64-(7+(n-1)*b) >= b valid bits
+// ahead of the last symbol: n*b <= 56.
+const (
+	fastSymbols   = 5  // tablelog 9..11: 5*11 = 55
+	fast8bSymbols = 7  // tablelog 5..8: 7*8 = 56
+	fast4bSymbols = 14 // tablelog <= 4: 14*4 = 56
+)
 
-	val := GP64()
-	Commentf("val0 := br%d.peekTopBits(peekBits)", id)
-	CX := reg.CL
-	MOVQ(brValue, val.As64())
-	MOVQ(peekBits, CX.As64())
-	SHRQ(CX, val.As64()) // val = (value >> peek_bits) & mask
-
-	Comment("v0 := table[val0&mask]")
-	MOVW(Mem{Base: table, Index: val.As64(), Scale: 2}, CX.As16())
-
-	Commentf("br%d.advance(uint8(v0.entry)", id)
-	out := reg.RAX             // Fixed since we need 8H
-	MOVB(CX.As8H(), out.As8()) // AL = uint8(v0.entry >> 8)
-
-	SHLQ(CX, brValue)                // value <<= n
-	ADDB(CX.As8(), brBitsRead.As8()) // bits_read += n
-
-	Commentf("val1 := br%d.peekTopBits(peekBits)", id)
-	MOVQ(peekBits, CX.As64())
-	MOVQ(brValue, val.As64())
-	SHRQ(CX, val.As64()) // val = (value >> peek_bits) & mask
-
-	Comment("v1 := table[val1&mask]")
-	MOVW(Mem{Base: table, Index: val.As64(), Scale: 2}, CX.As16()) // tmp - v1
-
-	Commentf("br%d.advance(uint8(v1.entry))", id)
-	MOVB(CX.As8H(), out.As8H())      // AH = uint8(v0.entry >> 8)
-	SHLQ(CX, brValue)                // value <<= n
-	ADDB(CX.As8(), brBitsRead.As8()) // bits_read += n
-
-	Comment("these two writes get coalesced")
-	Comment("out[id * dstEvery + 0] = uint8(v0.entry >> 8)")
-	Comment("out[id * dstEvery + 1] = uint8(v1.entry >> 8)")
-	MOVW(out.As16(), bufferIndex(id, buffer, dstEvery))
-
-	Comment("update the bitreader structure")
-	offset := id * bitReader__size
-	MOVQ(brValue, Mem{Base: br, Disp: offset + bitReader_value})
-	MOVB(brBitsRead.As8(), Mem{Base: br, Disp: offset + bitReader_bitsRead})
+// outputBoundShift returns the shift that divides an output byte budget by
+// the next power of two at or above nSyms, a cheap conservative bound on
+// the iterations a batch may run (5 and 7 -> 8, 14 -> 16). It panics if
+// the shift would not cover nSyms, since the loops write nSyms bytes per
+// iteration without further checks.
+func outputBoundShift(nSyms int) int {
+	shift := mbits.Len(uint(nSyms - 1))
+	if nSyms > 1<<shift {
+		panic("output bound does not cover nSyms")
+	}
+	return shift
 }
 
-func (d decompress4x) generateProcedure4x8bit(name string) {
+// generateProcedure emits the Decompress4X main loop for one symbols-per-
+// reload count. It follows zstd's HUF_decompress4X1 fast loop.
+//
+// Bit container layout. Each stream owns a 64-bit register holding the next
+// bits to decode, most significant first, with a single "sentinel" 1 bit
+// directly below them and zeros below that:
+//
+//	bit 63 ............................ bit 0
+//	[ unread bits (top) ][1][ 0 0 0 ... 0 ]
+//	                      ^ position = bits consumed since the last reload
+//
+// Decoding shifts the register left, so the sentinel's position (its
+// trailing zero count) is the consumed count and no bitsRead register is
+// needed. A reload backs the input pointer up by whole consumed bytes, loads
+// a fresh 8-byte window, ORs a new sentinel into bit 0 and shifts by the 0-7
+// leftover bits. Bit 0 of a window is a real data bit, but it is never
+// consumed before the next reload re-reads memory, so the OR is harmless
+// (bitReaderShifted.restoreFromAsm re-reads memory for the same reason).
+//
+// Register budget: the four containers, the four output pointers, the table
+// and peekBits are live throughout (10 of the 13 avo allocates). The input
+// pointers and the inner-loop limit live in stack slots rather than in ctx,
+// so ctx is dead inside the inner loop (it is re-read from the argument at
+// the top of the outer loop and at done) and its register is free for the
+// reload's pointer temporary. On arm64, -arm64-promote-stack-slots keeps the
+// slots in registers and folds the reload's slot copies away.
+func (d decompress4x) generateProcedure(name string, nSyms int) {
 	Package("github.com/snissn/compress/huff0")
 	TEXT(name, 0, "func(ctx* decompress4xContext)")
-	Doc(name+" is an x86 assembler implementation of Decompress4X when tablelog > 8.decodes a sequence", "")
+	doc := []string{fmt.Sprintf("%s decodes %d symbols per stream per reload from four interleaved huff0 streams.", name, nSyms)}
+	if !d.bmi2 {
+		doc = append(doc, "avo stamps it as requiring BMI because of TZCNT, but it runs as BSF on CPUs without BMI1 (see reload).")
+	}
+	Doc(doc...)
 	Pragma("noescape")
 
-	exhausted := GP8()
-	buffer := GP64()
-	limit := GP64()
-
+	// Every memory operand below is a field of ctx, of the bit readers it
+	// points to, or one of the stack slots.
+	ctx := Dereference(Param("ctx"))
+	var ipSlot [4]Mem
+	for i := range ipSlot {
+		ipSlot[i] = AllocLocal(8)
+	}
+	innerSlot := AllocLocal(8)
 	peekBits := GP64()
-	dstEvery := GP64()
 	table := GP64()
-
-	br := GP64()
-
+	var op, bits [4]reg.GPVirtual
+	for i := range op {
+		op[i] = GP64()
+		bits[i] = GP64()
+	}
 	Comment("Preload values")
+	Load(ctx.Field("peekBits"), peekBits)
+	Load(ctx.Field("tbl"), table)
+	Load(ctx.Field("out"), op[0])
 	{
-		ctx := Dereference(Param("ctx"))
-		Load(ctx.Field("peekBits"), peekBits)
-		Load(ctx.Field("out"), buffer)
-		Load(ctx.Field("limit"), limit)
+		dstEvery := GP64()
 		Load(ctx.Field("dstEvery"), dstEvery)
-		Load(ctx.Field("tbl"), table)
-		Load(ctx.Field("pbr"), br)
+		LEAQ(Mem{Base: op[0], Index: dstEvery, Scale: 1}, op[1])
+		LEAQ(Mem{Base: op[0], Index: dstEvery, Scale: 2}, op[2])
+		LEAQ(Mem{Base: dstEvery, Index: dstEvery, Scale: 2}, op[3])
+		ADDQ(op[0], op[3])
 	}
 
-	Comment("Main loop")
-	Label("main_loop")
+	Comment("Copy the input pointers to their stack slots")
+	for i := range ipSlot {
+		t := GP64()
+		Load(ctx.Field("ip").Index(i), t)
+		MOVQ(t, ipSlot[i])
+	}
 
-	// Check if we have space. We could zero exhausted outside the loop,
-	// but doing it here is a hint to the CPU that there's no dependency
-	// on the previous iteration's value.
-	XORL(exhausted.As32(), exhausted.As32())
-	CMPQ(buffer, limit)
-	SETGE(exhausted)
-	d.decodeFourValues(0, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeFourValues(1, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeFourValues(2, br, peekBits, table, buffer, dstEvery, exhausted)
-	d.decodeFourValues(3, br, peekBits, table, buffer, dstEvery, exhausted)
-
-	ADDQ(U8(4), buffer) // off += 4
-
-	TESTB(exhausted, exhausted) // any br[i].ofs < 4?
-	JZ(LabelRef("main_loop"))
-
+	Comment("Convert each bit reader to sentinel form: bits = value | 1<<bitsRead")
 	{
+		br := GP64()
+		Load(ctx.Field("pbr"), br)
+		for i := range 4 {
+			off := i * bitReader__size
+			tmp := GP64()
+			MOVQ(Mem{Base: br, Disp: off + bitReader_value}, bits[i])
+			MOVBQZX(Mem{Base: br, Disp: off + bitReader_bitsRead}, tmp)
+			BTSQ(tmp, bits[i])
+		}
+	}
+
+	Label("outer_loop")
+	{
+		// The outer loop only re-checks bounds after a whole batch of
+		// iterations, and each iteration writes nSyms bytes per stream, so
+		// the batch must satisfy iters*nSyms <= limit-op0.
 		ctx := Dereference(Param("ctx"))
+		outShift := outputBoundShift(nSyms)
+		Commentf("Iterations allowed by the output: (limit - op0) / %d", 1<<outShift)
+		iters := GP64()
+		Load(ctx.Field("limit"), iters)
+		SUBQ(op[0], iters)
+		JLE(LabelRef("done"))
+		SHRQ(U8(outShift), iters)
+
+		Comment("Iterations allowed by the input: a reload backs a pointer up by at most 7 bytes")
+		Comment("(whatever nSyms is), so every read stays inside the block while the lowest")
+		Comment("pointer stays above ilowest.")
+		ilowest, _ := ctx.Field("ilowest").Resolve()
+		for i := range 4 {
+			t := GP64()
+			MOVQ(ipSlot[i], t)
+			SUBQ(ilowest.Addr, t)
+			SHRQ(U8(3), t)
+			CMPQ(t, iters)
+			CMOVQCS(t, iters)
+		}
+		TESTQ(iters, iters)
+		JZ(LabelRef("done"))
+		IMUL3Q(Imm(uint64(nSyms)), iters, iters)
+		ADDQ(op[0], iters)
+		MOVQ(iters, innerSlot)
+	}
+
+	// Align the loop head (and so the function) to 64 bytes so its placement
+	// does not depend on what the linker puts before it. The padding runs
+	// once per outer iteration, i.e. once per batch of symbols.
+	PCALIGN(U8(64))
+	Label("inner_loop")
+	for k := range nSyms {
+		for i := range 4 {
+			Commentf("stream %d, symbol %d", i, k)
+			d.decodeSymbol(k, bits[i], op[i], peekBits, table)
+		}
+	}
+	Comment("Reload the four bit containers")
+	for i := range 4 {
+		d.reload(bits[i], ipSlot[i])
+	}
+	for i := range 4 {
+		ADDQ(U8(nSyms), op[i])
+	}
+	CMPQ(op[0], innerSlot)
+	JB(LabelRef("inner_loop"))
+	JMP(LabelRef("outer_loop"))
+
+	Label("done")
+	Comment("Hand the state back: off = ip - in (negative when the window reached below the stream start),")
+	Comment("value = the sentinel-form container. bitReaderShifted.restoreFromAsm normalizes both.")
+	ctx = Dereference(Param("ctx"))
+	{
+		br := GP64()
+		Load(ctx.Field("pbr"), br)
+		for i := range 4 {
+			off := i * bitReader__size
+			tmp := GP64()
+			MOVQ(ipSlot[i], tmp)
+			SUBQ(Mem{Base: br, Disp: off + bitReader_in}, tmp)
+			MOVQ(tmp, Mem{Base: br, Disp: off + bitReader_off})
+			MOVQ(bits[i], Mem{Base: br, Disp: off + bitReader_value})
+		}
+	}
+	{
 		ctxout, _ := ctx.Field("out").Resolve()
-		decoded := buffer
+		decoded := op[0]
 		SUBQ(ctxout.Addr, decoded)
 		SHLQ(U8(2), decoded) // decoded *= 4
-
 		Store(decoded, ctx.Field("decoded"))
 	}
 	RET()
 }
 
-func (d decompress4x) decodeFourValues(id int, br, peekBits, table, buffer, dstEvery, exhausted reg.GPVirtual) {
-	brValue, brBitsRead := d.fillFast32(id, 32, br, exhausted)
-
-	decompress := func(valID int, outByte reg.Register) {
-		CX := reg.CL
-		val := GP64()
-		Commentf("val%d := br%d.peekTopBits(peekBits)", valID, id)
-		MOVQ(brValue, val.As64())
-		MOVQ(peekBits, CX.As64())
-		SHRQ(CX, val.As64()) // val = (value >> peek_bits) & mask
-
-		Commentf("v%d := table[val0&mask]", valID)
-		MOVW(Mem{Base: table, Index: val.As64(), Scale: 2}, CX.As16())
-
-		Commentf("br%d.advance(uint8(v%d.entry)", id, valID)
-		MOVB(CX.As8H(), outByte) // outByte = uint8(v0.entry >> 8)
-
-		SHLQ(CX, brValue)          // value <<= n
-		ADDB(CX, brBitsRead.As8()) // bits_read += n
+// decodeSymbol decodes one symbol from bits into op[k]: peek the top
+// peekBits bits, look the entry up, shift the container by the entry's low
+// byte (its bit length) and store the entry's high byte (the symbol).
+func (d decompress4x) decodeSymbol(k int, bits, op, peekBits, table reg.GPVirtual) {
+	val := GP64()
+	if d.bmi2 {
+		SHRXQ(peekBits, bits, val)
+		MOVWQZX(Mem{Base: table, Index: val, Scale: 2}, val)
+		SHLXQ(val, bits, bits)
+		SHRQ(U8(8), val)
+		MOVB(val.As8(), Mem{Base: op, Disp: k})
+		return
 	}
-
-	out := reg.RAX // Fixed since we need 8H
-	decompress(0, out.As8L())
-	decompress(1, out.As8H())
-	BSWAPL(out.As32())
-	decompress(2, out.As8H())
-	decompress(3, out.As8L())
-	BSWAPL(out.As32())
-
-	Comment("these four writes get coalesced")
-	Comment("out[id * dstEvery + 0] = uint8(v0.entry >> 8)")
-	Comment("out[id * dstEvery + 1] = uint8(v1.entry >> 8)")
-	Comment("out[id * dstEvery + 3] = uint8(v2.entry >> 8)")
-	Comment("out[id * dstEvery + 4] = uint8(v3.entry >> 8)")
-	MOVL(out.As32(), bufferIndex(id, buffer, dstEvery))
-
-	Comment("update the bitreader structure")
-	offset := id * bitReader__size
-	MOVQ(brValue, Mem{Base: br, Disp: offset + bitReader_value})
-	MOVB(brBitsRead.As8(), Mem{Base: br, Disp: offset + bitReader_bitsRead})
+	// x86 variable shifts take their count in CL, so the generic twin
+	// routes both counts through RCX.
+	MOVQ(peekBits, reg.RCX)
+	MOVQ(bits, val)
+	SHRQ(reg.CL, val)
+	MOVWQZX(Mem{Base: table, Index: val, Scale: 2}, reg.RCX)
+	SHLQ(reg.CL, bits)
+	SHRQ(U8(8), reg.RCX)
+	MOVB(reg.CL, Mem{Base: op, Disp: k})
 }
 
-func bufferIndex(id int, buffer, dstEvery reg.GPVirtual) Mem {
-	switch id {
-	case 0:
-		return Mem{Base: buffer}
-	case 1, 2:
-		return Mem{Base: buffer, Index: dstEvery, Scale: byte(id)}
-	case 3:
-		stride3 := GP64() // stride3 := 3*dstEvery
-		LEAQ(Mem{Base: dstEvery, Index: dstEvery, Scale: 2}, stride3)
-		return Mem{Base: buffer, Index: stride3, Scale: 1}
-	default:
-		panic("id must be >=0, <4")
-	}
-}
-
-func (d decompress4x) fillFast32(id, atLeast int, br, exhausted reg.GPVirtual) (brValue, brBitsRead reg.GPVirtual) {
-	if atLeast > 32 {
-		panic(fmt.Sprintf("at least (%d) cannot be >32", atLeast))
-	}
-	Commentf("br%d.fillFast32()", id)
-	brValue = GP64()
-	brBitsRead = GP64()
-	offset := bitReader__size * id
-	MOVQ(Mem{Base: br, Disp: offset + bitReader_value}, brValue)
-	MOVBQZX(Mem{Base: br, Disp: offset + bitReader_bitsRead}, brBitsRead)
-
-	// We must have at least 2 * max tablelog left
-	CMPQ(brBitsRead, U8(64-atLeast))
-	JBE(LabelRef("skip_fill" + strconv.Itoa(id)))
-	brOffset := GP64()
-	MOVQ(Mem{Base: br, Disp: offset + bitReader_off}, brOffset)
-
-	SUBQ(U8(32), brBitsRead) // b.bitsRead -= 32
-	SUBQ(U8(4), brOffset)    // b.off -= 4
-
-	// v := b.in[b.off-4 : b.off]
-	// v = v[:4]
-	// low := (uint32(v[0])) | (uint32(v[1]) << 8) | (uint32(v[2]) << 16) | (uint32(v[3]) << 24)
-	tmp := GP64()
-	MOVQ(Mem{Base: br, Disp: offset + bitReader_in}, tmp)
-
-	Comment("b.value |= uint64(low) << (b.bitsRead & 63)")
-	addr := Mem{Base: brOffset, Index: tmp.As64(), Scale: 1}
-	CX := reg.CL
-	MOVL(addr, tmp.As32()) // tmp = uint32(b.in[b.off:b.off+4])
-	MOVQ(brBitsRead, CX.As64())
-	SHLQ(CX, tmp.As64())
-
-	MOVQ(brOffset, Mem{Base: br, Disp: offset + bitReader_off})
-	ORQ(tmp.As64(), brValue)
-	{
-		Commentf("exhausted += (br%d.off < 4)", id)
-		CMPQ(brOffset, U8(4))
-		// Add carry from brOffset-4. We do this at most four times per iteration,
-		// and every iteration resets exhausted's lower byte, so it doesn't overflow.
-		ADCB(I8(0), exhausted)
-	}
-
-	Label("skip_fill" + strconv.Itoa(id))
-	return
-}
-
-type bitReader struct {
-	in       reg.GPVirtual
-	off      reg.GPVirtual
-	value    reg.GPVirtual
-	bitsRead reg.GPVirtual
-	id       int
-	bmi2     bool
-}
-
-func (b *bitReader) uniqId() string {
-	b.id += 1
-	return strconv.Itoa(b.id)
-}
-
-func (b *bitReader) load(pointer gotypes.Component) {
-	b.in = GP64()
-	b.off = GP64()
-	b.value = GP64()
-	b.bitsRead = GP64()
-
-	Load(pointer.Field("in").Base(), b.in)
-	Load(pointer.Field("off"), b.off)
-	Load(pointer.Field("value"), b.value)
-	Load(pointer.Field("bitsRead"), b.bitsRead)
-}
-
-func (b *bitReader) store(pointer gotypes.Component) {
-	Store(b.off, pointer.Field("off"))
-	Store(b.value, pointer.Field("value"))
-	// Note: explicit As8(), without this avo reports: "could not deduce mov instruction"
-	Store(b.bitsRead.As8(), pointer.Field("bitsRead"))
-}
-
-func (b *bitReader) fillFast() {
-	label := "bitReader_fillFast_" + b.uniqId() + "_end"
-	CMPQ(b.bitsRead, U8(32))
-	JL(LabelRef(label))
-
-	SUBQ(U8(32), b.bitsRead)
-	SUBQ(U8(4), b.off)
-
-	tmp := GP64()
-	MOVL(Mem{Base: b.in, Index: b.off, Scale: 1}, tmp.As32())
-	if b.bmi2 {
-		SHLXQ(b.bitsRead, tmp, tmp)
+// reload tops up one bit container from its input pointer ip (a memory
+// operand): the trailing zero count is the number of consumed bits, whole
+// bytes move the pointer back, the fresh 8-byte window gets a new sentinel
+// in bit 0, and the 0-7 leftover bits are re-applied as a shift.
+func (d decompress4x) reload(bits reg.GPVirtual, ip Mem) {
+	consumed := GP64()
+	// TZCNT rather than BSF in both twins: the sentinel guarantees a set
+	// bit, for which pre-BMI1 CPUs execute TZCNT (REP BSF) as BSF with the
+	// same result, and unlike BSF its destination is write-only, so it does
+	// not become a loop-carried register.
+	TZCNTQ(bits, consumed)
+	var nb, nb8 reg.Register
+	if d.bmi2 {
+		nb = GP64()
 	} else {
-		MOVQ(b.bitsRead, reg.RCX)
-		SHLQ(reg.CL, tmp)
+		nb, nb8 = reg.RCX, reg.CL
 	}
-	ORQ(tmp, b.value)
-	Label(label)
-}
-
-func (b *bitReader) peekTopBits(n reg.GPVirtual) reg.GPVirtual {
-	res := GP64()
-	if b.bmi2 {
-		SHRXQ(n, b.value, res)
+	MOVQ(consumed, nb)
+	ANDQ(U8(7), nb)
+	SHRQ(U8(3), consumed)
+	// The pointer gets its own temporary, never bits: a register whose
+	// value is copied to and from the slot can share the slot's promoted
+	// arm64 register, which turns this into one SUB and the load.
+	ptr := GP64()
+	MOVQ(ip, ptr)
+	SUBQ(consumed, ptr)
+	MOVQ(ptr, ip)
+	MOVQ(Mem{Base: ptr}, bits)
+	ORQ(U8(1), bits)
+	if d.bmi2 {
+		SHLXQ(nb, bits, bits)
 	} else {
-		MOVQ(n, reg.RCX)
-		MOVQ(b.value, res)
-		SHRQ(reg.CL, res)
-	}
-
-	return res
-}
-
-func (b *bitReader) advance(n reg.Register) {
-	ADDQ(n, b.bitsRead)
-	if b.bmi2 {
-		SHLXQ(n, b.value, b.value)
-	} else {
-		MOVQ(n, reg.RCX)
-		SHLQ(reg.CL, b.value)
+		SHLQ(nb8, bits)
 	}
 }
 
+// decompress1x emits the Decompress1X main loops. A single stream is one
+// serial dependency chain (peek, table load, shift), so unlike the 4X loop
+// there is no other stream to hide a reload behind: the sentinel reload
+// (trailing zero count, pointer math, load, shift) would sit on that chain
+// once per group. Instead the 1X loop keeps the consumed count in its own
+// register, as the Go bit reader does, and refills by ORing the consumed
+// whole bytes back in from below the window with shift counts computed off
+// the chain, so a refill joins the chain with a single OR. Every value is
+// register resident.
 type decompress1x struct {
 	bmi2 bool
 }
 
-func (d decompress1x) generateProcedure(name string) {
+// generateProcedure emits the Decompress1X main loop for one symbols-per-
+// refill count.
+//
+// Container invariant: bits == load64(in[ip:ip+8]) << bitsRead with the low
+// bitsRead bits zero, which is bitReaderShifted's own invariant, so the
+// state hands back to Go as it is. bitsRead is kept as the low byte of a
+// running sum of table entries (nBits in the low byte, the symbol above it),
+// which saves masking the entry per symbol: the symbol halves never carry
+// into the low byte because a group consumes fewer than 256 bits.
+//
+// Bounds work as in the 4X loop: a batch of inner iterations is bounded by
+// the output capacity (divided by the next power of two at or above nSyms)
+// and by the distance to the stream start (each refill reads the 8 bytes
+// below the window and moves it down by at most 7 bytes).
+func (d decompress1x) generateProcedure(name string, nSyms int) {
 	Package("github.com/snissn/compress/huff0")
 	TEXT(name, 0, "func(ctx* decompress1xContext)")
-	Doc(name+" is an x86 assembler implementation of Decompress1X", "")
+	Doc(fmt.Sprintf("%s decodes %d symbols per refill from one huff0 stream.", name, nSyms))
 	Pragma("noescape")
 
-	br := bitReader{}
-	br.bmi2 = d.bmi2
-
-	buffer := GP64()
-	bufferEnd := GP64() // the past-end address of buffer
-	dt := GP64()
+	ctx := Dereference(Param("ctx"))
 	peekBits := GP64()
+	table := GP64()
+	op := GP64()
+	limit := GP64()
+	ip := GP64()
+	ilowest := GP64()
+	bits := GP64()
+	bitsRead := GP64()
 
+	Comment("Preload values")
+	Load(ctx.Field("peekBits"), peekBits)
+	Load(ctx.Field("tbl"), table)
+	Load(ctx.Field("out"), op)
+	Load(ctx.Field("outCap"), limit)
+	ADDQ(op, limit)
+	Load(ctx.Field("ip"), ip)
+	Load(ctx.Field("ilowest"), ilowest)
 	{
-		ctx := Dereference(Param("ctx"))
-		Load(ctx.Field("out"), buffer)
-
-		outCap := GP64()
-		Load(ctx.Field("outCap"), outCap)
-		CMPQ(outCap, U8(4))
-		JB(LabelRef("error_max_decoded_size_exceeded"))
-
-		LEAQ(Mem{Base: buffer, Index: outCap, Scale: 1}, bufferEnd)
-
-		// load bitReader struct
-		pbr := Dereference(ctx.Field("pbr"))
-		br.load(pbr)
-
-		Load(ctx.Field("tbl"), dt)
-		Load(ctx.Field("peekBits"), peekBits)
+		br := GP64()
+		Load(ctx.Field("pbr"), br)
+		MOVQ(Mem{Base: br, Disp: bitReader_value}, bits)
+		MOVBQZX(Mem{Base: br, Disp: bitReader_bitsRead}, bitsRead)
 	}
 
-	JMP(LabelRef("loop_condition"))
-
-	Label("main_loop")
-
-	out := reg.AX // Fixed, as we need an 8H part
-
-	Comment("Check if we have room for 4 bytes in the output buffer")
+	inner := GP64()
+	Label("outer_loop")
 	{
-		tmp := GP64()
-		LEAQ(Mem{Base: buffer, Disp: 4}, tmp)
-		CMPQ(tmp, bufferEnd)
-		JGE(LabelRef("error_max_decoded_size_exceeded"))
+		outShift := outputBoundShift(nSyms)
+		Commentf("Iterations allowed by the output: (limit - op) / %d", 1<<outShift)
+		iters := GP64()
+		MOVQ(limit, iters)
+		SUBQ(op, iters)
+		JLE(LabelRef("done"))
+		SHRQ(U8(outShift), iters)
+
+		Comment("Iterations allowed by the input: a refill reads the 8 bytes below the window and")
+		Comment("moves it down by at most 7, so every read stays inside the stream while ip stays")
+		Comment("at least 8 above ilowest.")
+		t := GP64()
+		MOVQ(ip, t)
+		SUBQ(ilowest, t)
+		SHRQ(U8(3), t)
+		CMPQ(t, iters)
+		CMOVQCS(t, iters)
+		TESTQ(iters, iters)
+		JZ(LabelRef("done"))
+		IMUL3Q(Imm(uint64(nSyms)), iters, inner)
+		ADDQ(op, inner)
 	}
 
-	decompress := func(id int, out reg.Register) {
-		d.decompress(id, &br, peekBits, dt, out)
+	// Align the loop head (and so the function) to 64 bytes so its placement
+	// does not depend on what the linker puts before it. The padding runs
+	// once per outer iteration, i.e. once per batch of symbols.
+	PCALIGN(U8(64))
+	Label("inner_loop")
+	for k := range nSyms {
+		Commentf("symbol %d", k)
+		d.decodeSymbol(k, bits, bitsRead, op, peekBits, table)
 	}
+	Comment("Refill the whole bytes consumed from below the window")
+	d.refill(bits, bitsRead, ip)
+	ADDQ(U8(nSyms), op)
+	CMPQ(op, inner)
+	JB(LabelRef("inner_loop"))
+	JMP(LabelRef("outer_loop"))
 
-	Comment("Decode 4 values")
-	br.fillFast()
-	decompress(0, out.As8L())
-	decompress(1, out.As8H())
-	BSWAPL(out.As32())
-
-	br.fillFast()
-	decompress(2, out.As8H())
-	decompress(3, out.As8L())
-	BSWAPL(out.As32())
-
-	Comment("Store the decoded values")
-	MOVL(out.As32(), Mem{Base: buffer})
-	ADDQ(U8(4), buffer)
-
-	Label("loop_condition")
-	CMPQ(br.off, U8(8))
-	JGE(LabelRef("main_loop"))
-
-	Comment("Update ctx structure")
+	Label("done")
+	Comment("Hand the state back in the Go bit reader's own form: off = ip - in, value, bitsRead.")
 	{
-		// calculate decoded as current `out` - initial `out`
-		ctx := Dereference(Param("ctx"))
+		br := GP64()
+		Load(ctx.Field("pbr"), br)
+		SUBQ(Mem{Base: br, Disp: bitReader_in}, ip)
+		MOVQ(ip, Mem{Base: br, Disp: bitReader_off})
+		MOVQ(bits, Mem{Base: br, Disp: bitReader_value})
+		MOVB(bitsRead.As8(), Mem{Base: br, Disp: bitReader_bitsRead})
+	}
+	{
 		ctxout, _ := ctx.Field("out").Resolve()
-		decoded := buffer
-		SUBQ(ctxout.Addr, decoded)
-		Store(decoded, ctx.Field("decoded"))
-
-		pbr := Dereference(ctx.Field("pbr"))
-		br.store(pbr)
+		SUBQ(ctxout.Addr, op)
+		Store(op, ctx.Field("decoded"))
 	}
-
-	RET()
-
-	Comment("Report error")
-	Label("error_max_decoded_size_exceeded")
-	{
-		ctx := Dereference(Param("ctx"))
-		tmp := GP64()
-		MOVQ(I64(-1), tmp)
-		Store(tmp, ctx.Field("decoded"))
-	}
-
 	RET()
 }
 
-func (d decompress1x) decompress(id int, br *bitReader, peekBits, dt reg.GPVirtual, out reg.Register) {
-	// v := dt[br.peekBitsFast(d.actualTableLog)&tlMask]
-	k := br.peekTopBits(peekBits)
-	v := reg.RCX // Fixed, as we need 8H part
-	MOVW(Mem{Base: dt, Index: k, Scale: 2}, v.As16())
+// decodeSymbol decodes one symbol from bits into op[k]: peek the top
+// peekBits bits, look the entry up, shift the container by the entry's low
+// byte (its bit length; a shift count is taken mod 64, so the symbol half is
+// harmless), add the whole entry to the running consumed count and store
+// the entry's high byte (the symbol).
+func (d decompress1x) decodeSymbol(k int, bits, bitsRead, op, peekBits, table reg.GPVirtual) {
+	val := GP64()
+	if d.bmi2 {
+		SHRXQ(peekBits, bits, val)
+		MOVWQZX(Mem{Base: table, Index: val, Scale: 2}, val)
+		SHLXQ(val, bits, bits)
+		ADDQ(val, bitsRead)
+		SHRQ(U8(8), val)
+		MOVB(val.As8(), Mem{Base: op, Disp: k})
+		return
+	}
+	// x86 variable shifts take their count in CL, so the generic twin
+	// routes both counts through RCX.
+	MOVQ(peekBits, reg.RCX)
+	MOVQ(bits, val)
+	SHRQ(reg.CL, val)
+	MOVWQZX(Mem{Base: table, Index: val, Scale: 2}, reg.RCX)
+	SHLQ(reg.CL, bits)
+	ADDQ(reg.RCX, bitsRead)
+	SHRQ(U8(8), reg.RCX)
+	MOVB(reg.CL, Mem{Base: op, Disp: k})
+}
 
-	// buf[id] = uint8(v.entry >> 8)
-	MOVB(v.As8H(), out)
-
-	// br.advance(uint8(v.entry))
-	MOVBQZX(v.As8L(), v)
-	br.advance(v)
+// refill ORs the r = bitsRead&^7 consumed whole-byte bits back into the
+// container from the 8 bytes below the window: their top r bits, shifted
+// down to bit 0 and back up to sit just below the unread bits, which is
+// bitsRead&7. The window then moves down by r/8 bytes and bitsRead drops to
+// bitsRead&7. The right shift by 64-r is done as two shifts (1, then 63-r)
+// so that r == 0 contributes nothing; 63-r is 63^r because r is a multiple
+// of 8. Only the final OR depends on the container, so the refill costs the
+// serial chain one instruction.
+func (d decompress1x) refill(bits, bitsRead, ip reg.GPVirtual) {
+	r := GP64()
+	t := GP64()
+	MOVQ(bitsRead, r)
+	ANDQ(U8(56), r)
+	MOVQ(Mem{Base: ip, Disp: -8}, t)
+	SHRQ(U8(1), t)
+	ANDQ(U8(7), bitsRead)
+	if d.bmi2 {
+		s := GP64()
+		MOVQ(r, s)
+		XORQ(U8(63), s)
+		SHRXQ(s, t, t)
+		SHLXQ(bitsRead, t, t)
+	} else {
+		MOVQ(r, reg.RCX)
+		XORQ(U8(63), reg.RCX)
+		SHRQ(reg.CL, t)
+		MOVQ(bitsRead, reg.RCX)
+		SHLQ(reg.CL, t)
+	}
+	ORQ(t, bits)
+	SHRQ(U8(3), r)
+	SUBQ(r, ip)
 }

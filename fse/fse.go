@@ -8,7 +8,7 @@
 // Finite State Entropy encoding provides a fast near-optimal symbol encoding/decoding
 // for byte blocks as implemented in zstd.
 //
-// See https://github.com/snissn/compress/tree/master/fse for more information.
+// See https://github.com/klauspost/compress/tree/master/fse for more information.
 package fse
 
 import (
@@ -132,6 +132,12 @@ func (s *Scratch) prepare(in []byte) (*Scratch, error) {
 	}
 
 	return s, nil
+}
+
+// cleanup clears any pointers to user supplied buffers.
+func (s *Scratch) cleanup() {
+	s.br.b = nil
+	s.bits.in = nil
 }
 
 // tableStep returns the next table index.

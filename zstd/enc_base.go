@@ -21,14 +21,12 @@ type fastBase struct {
 	crc         *xxhash.Digest
 	tmp         [8]byte
 	blk         *blockEnc
-	lastDictID  uint32
-	// Whether the beginning of hist currently contains the dictionary content.
+	lastDict *dict
+	// Whether the beginning of hist currently contains this dictionary's content.
 	// This allows Reset(dict, ...) to avoid copying dict.content into history on
 	// every reset for small independent frames.
-	histHasDict bool
-	histDictID  uint32
-	histDictLen int
-	lowMem      bool
+	histDict *dict
+	lowMem   bool
 }
 
 // CRC returns the underlying CRC writer.
@@ -78,7 +76,7 @@ func (e *fastBase) addBlock(src []byte) int32 {
 			e.cur += offset
 			e.hist = e.hist[:e.maxMatchOff]
 			// The history prefix has been overwritten.
-			e.histHasDict = false
+			e.histDict = nil
 		}
 	}
 	s := int32(len(e.hist))
@@ -107,7 +105,7 @@ func (e *fastBase) ensureHist(n int) {
 	}
 	e.hist = make([]byte, 0, l)
 	// New allocation; dictionary prefix is no longer present.
-	e.histHasDict = false
+	e.histDict = nil
 }
 
 // useBlock will replace the block with the provided one,
@@ -136,6 +134,35 @@ func (e *fastBase) matchlen(s, t int32, src []byte) int32 {
 		}
 	}
 	return int32(matchLen(src[s:], src[t:]))
+}
+
+// resetBasePrefix resets the encoder state and loads prefix as initial history.
+// This is used for parallel job encoding where non-first jobs need overlap context.
+// Rep offsets are set to defaults [1,4,8] (invalidated, matching C behavior).
+func (e *fastBase) resetBasePrefix(prefix []byte) {
+	if e.blk == nil {
+		e.blk = &blockEnc{lowMem: e.lowMem}
+		e.blk.init()
+	} else {
+		e.blk.reset(nil)
+	}
+	e.blk.initNewEncode()
+	if e.crc == nil {
+		e.crc = xxhash.New()
+	} else {
+		e.crc.Reset()
+	}
+	e.blk.dictLitEnc = nil
+	e.ensureHist(len(prefix) + maxCompressedBlockSize)
+	// Bump cur so old table entries fall outside the window.
+	// When cur >= bufferReset, leave it; the first Encode call
+	// will shift/clear tables, preserving valid prefix entries.
+	if e.cur < e.bufferReset {
+		e.cur += e.maxMatchOff + int32(len(e.hist))
+	}
+	e.hist = e.hist[:0]
+	e.hist = append(e.hist, prefix...)
+	e.histDict = nil
 }
 
 // Reset the encoding table.
@@ -169,7 +196,7 @@ func (e *fastBase) resetBase(d *dict, singleBlock bool) {
 	}
 	if d == nil {
 		e.hist = e.hist[:0]
-		e.histHasDict = false
+		e.histDict = nil
 		return
 	}
 
@@ -180,16 +207,15 @@ func (e *fastBase) resetBase(d *dict, singleBlock bool) {
 	}
 	// Transfer litenc.
 	e.blk.dictLitEnc = d.litEnc
+	e.blk.coders.seedPrevFromDict(d)
 
 	dictLen := len(d.content)
-	if e.histHasDict && e.histDictID == d.id && e.histDictLen == dictLen {
+	if e.histDict == d {
 		// Reuse previously copied dictionary content.
 		e.hist = e.hist[:dictLen]
 		return
 	}
 	e.hist = e.hist[:dictLen]
 	copy(e.hist, d.content)
-	e.histHasDict = true
-	e.histDictID = d.id
-	e.histDictLen = dictLen
+	e.histDict = d
 }

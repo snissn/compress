@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"reflect"
 	"strings"
@@ -193,6 +194,11 @@ func TestOneMByte(t *testing.T) {
 
 		decompresser := NewReader(&compressedOutput)
 		t.Log("level:", level, "compressed:", compressedOutput.Len())
+		// A window of zeros is about 1 KiB at every matching level (around 130 KiB
+		// with Huffman only); a regression in match selection would show up here.
+		if level >= BestSpeed && compressedOutput.Len() > 4096 {
+			t.Errorf("level %d: compressed %d bytes, expected a few KiB at most", level, compressedOutput.Len())
+		}
 		if _, err := io.Copy(&decompressedOutput, decompresser); err != nil {
 			t.Fatalf("decompress: %s", err)
 		}
@@ -492,6 +498,88 @@ func TestWriterDict(t *testing.T) {
 	}
 }
 
+// TestSmallFlushKeepsHistory checks that a block too small to compress does not
+// discard the match history, so data written after it, up to Close, can still
+// be matched against data written before it.
+// See https://go.dev/issue/81542.
+func TestSmallFlushKeepsHistory(t *testing.T) {
+	const msg = `{"id":"a7f3e9c2","name":"Wynn Kessler","age":34,"active":true,` +
+		`"tags":["alpha","beta","gamma"],"location":{"city":"Denver","zip":"80202"},` +
+		`"score":87.5,"joined":"2024-03-15T10:22:00Z","meta":{"verified":true,"level":3}}`
+
+	type writerCase struct {
+		name   string
+		create func(io.Writer) (*Writer, error)
+	}
+	var writers []writerCase
+	for level := 1; level <= 9; level++ {
+		writers = append(writers, writerCase{fmt.Sprintf("level=%d", level),
+			func(w io.Writer) (*Writer, error) { return NewWriter(w, level) }})
+	}
+	// Custom windows use their own encoder.
+	writers = append(writers, writerCase{"window=1024",
+		func(w io.Writer) (*Writer, error) { return NewWriterWindow(w, 1024) }})
+
+	// Separators on both sides of minNonLiteralBlockSize, below which the
+	// encoder does not look for matches at all.
+	for _, sep := range []string{"Testing", strings.Repeat("separator", 5)} {
+		for _, wc := range writers {
+			t.Run(fmt.Sprintf("%s/sep=%d", wc.name, len(sep)), func(t *testing.T) {
+				var buf bytes.Buffer
+				w, err := wc.create(&buf)
+				if err != nil {
+					t.Fatalf("%s: %v", wc.name, err)
+				}
+				// Reuse the writer, so that a Close leaving the compressor in
+				// its no-more-data state would show up here.
+				var first []byte
+				for range 2 {
+					buf.Reset()
+					write := func(s string) int {
+						before := buf.Len()
+						if _, err := io.WriteString(w, s); err != nil {
+							t.Fatalf("Write: %v", err)
+						}
+						if err := w.Flush(); err != nil {
+							t.Fatalf("Flush: %v", err)
+						}
+						return buf.Len() - before
+					}
+					write(msg)
+					write(sep)
+					if n := write(msg); n > 40 {
+						t.Errorf("repeat of a %d byte message took %d bytes, want it emitted as a match", len(msg), n)
+					}
+					tail := msg[:100]
+					before := buf.Len()
+					if _, err := io.WriteString(w, tail); err != nil {
+						t.Fatalf("Write: %v", err)
+					}
+					if err := w.Close(); err != nil {
+						t.Fatalf("Close: %v", err)
+					}
+					if n := buf.Len() - before; n > 40 {
+						t.Errorf("repeat of a %d byte tail at Close took %d bytes, want it emitted as a match", len(tail), n)
+					}
+					got, err := io.ReadAll(NewReader(bytes.NewReader(buf.Bytes())))
+					if err != nil {
+						t.Fatalf("ReadAll: %v", err)
+					}
+					if want := msg + sep + msg + tail; string(got) != want {
+						t.Errorf("roundtrip mismatch:\ngot  %q\nwant %q", got, want)
+					}
+					if first == nil {
+						first = bytes.Clone(buf.Bytes())
+					} else if !bytes.Equal(first, buf.Bytes()) {
+						t.Errorf("output after Reset differs: %d bytes, want %d", buf.Len(), len(first))
+					}
+					w.Reset(&buf)
+				}
+			})
+		}
+	}
+}
+
 // See http://code.google.com/p/go/issues/detail?id=2508
 func TestRegression2508(t *testing.T) {
 	if testing.Short() {
@@ -702,5 +790,48 @@ func TestBestSpeed(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestBestCompressionRuns checks that the level 9 gain estimate does not
+// reject matches on bytes that are missing from the first part of the window:
+// data made of long runs of varying byte values compressed about 7x worse at
+// level 9 than at level 8 once the input exceeded the first flate block.
+func TestBestCompressionRuns(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	input := make([]byte, 70000)
+	for i := 0; i < len(input); {
+		run := 1 + rng.Intn(300)
+		v := byte(rng.Intn(256))
+		for j := 0; j < run && i < len(input); j++ {
+			input[i] = v
+			i++
+		}
+	}
+	sizes := make(map[int]int)
+	for _, level := range []int{8, 9} {
+		var buf bytes.Buffer
+		w, err := NewWriter(&buf, level)
+		if err != nil {
+			t.Fatalf("NewWriter(%d): %v", level, err)
+		}
+		if _, err := w.Write(input); err != nil {
+			t.Fatalf("Write(%d): %v", level, err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatalf("Close(%d): %v", level, err)
+		}
+		sizes[level] = buf.Len()
+		out, err := io.ReadAll(NewReader(&buf))
+		if err != nil {
+			t.Fatalf("decompress(%d): %v", level, err)
+		}
+		if !bytes.Equal(out, input) {
+			t.Fatalf("level %d: decompressed output differs from input", level)
+		}
+	}
+	t.Logf("level 8: %d bytes, level 9: %d bytes", sizes[8], sizes[9])
+	if sizes[9] > sizes[8]*3/2 {
+		t.Errorf("level 9 output (%d bytes) is much larger than level 8 output (%d bytes)", sizes[9], sizes[8])
 	}
 }

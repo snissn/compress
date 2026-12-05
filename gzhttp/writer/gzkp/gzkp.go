@@ -1,4 +1,4 @@
-// Package gzkp provides gzip compression through github.com/snissn/compress/gzip.
+// Package gzkp provides gzip compression through github.com/klauspost/compress/gzip.
 package gzkp
 
 import (

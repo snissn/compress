@@ -155,8 +155,6 @@ func clearEncoderDictCache(enc encoder) {
 }
 
 func clearFastBaseDictCache(e *fastBase) {
-	e.lastDictID = 0
-	e.histHasDict = false
-	e.histDictID = 0
-	e.histDictLen = 0
+	e.lastDict = nil
+	e.histDict = nil
 }

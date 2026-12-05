@@ -1,19 +1,17 @@
 package main
 
-//go:generate go run gen.go -out ../seqdec_amd64.s -pkg=zstd
+//go:generate go run gen.go -out ../seqdec.s -arch amd64,arm64 -arm64-promote-stack-slots -arm64-pair-vector-moves -pkg=zstd
 
 import (
-	"flag"
 	"fmt"
 	"runtime"
 
 	_ "github.com/snissn/compress"
 
-	. "github.com/mmcloughlin/avo/build"
-	"github.com/mmcloughlin/avo/buildtags"
-	"github.com/mmcloughlin/avo/gotypes"
-	. "github.com/mmcloughlin/avo/operand"
-	"github.com/mmcloughlin/avo/reg"
+	. "github.com/honeycombio/avo/build"
+	"github.com/honeycombio/avo/gotypes"
+	. "github.com/honeycombio/avo/operand"
+	"github.com/honeycombio/avo/reg"
 )
 
 // insert extra checks here and there.
@@ -39,16 +37,31 @@ const errorOverread = 6
 
 const maxMatchLen = 131074
 
+// compressedBlockOverAlloc mirrors the constant of the same name in the zstd
+// package (they must agree): the number of extra bytes callers over-allocate
+// so the extended copies may overrun a run by up to this many bytes minus one,
+// and an empty literal run may read and write a full block past its position.
+// The widest such copy is the non-overlapping match's first block, which
+// overruns by up to matchFirstBlock-1 bytes (ml can be 1 after a history
+// split), so this must be at least matchFirstBlock.
+const compressedBlockOverAlloc = matchFirstBlock
+
+// matchFirstBlock is the number of bytes the extended non-overlapping match
+// copy writes unconditionally before looping in 32-byte steps. A multiple of
+// 16, at least 32.
+const matchFirstBlock = 32
+
 // size of struct seqVals
 const seqValsSize = 24
 
-func main() {
-	flag.Parse()
+// prefetchDist is how many sequences ahead executeSimple prefetches the
+// match source: the knee of a distance sweep on a Neoverse N1 (see
+// executeSimple.generateProcedure). Whether the prefetch runs is decided
+// per call by executeAsmContext.prefetch.
+const prefetchDist = 8
 
-	Constraint(buildtags.Not("appengine").ToConstraint())
-	Constraint(buildtags.Not("noasm").ToConstraint())
-	Constraint(buildtags.Term("gc").ToConstraint())
-	Constraint(buildtags.Not("noasm").ToConstraint())
+func main() {
+	ConstraintExpr("!noasm,gc")
 
 	o := options{
 		bmi2:     false,
@@ -123,6 +136,10 @@ type options struct {
 	bmi2     bool
 	fiftysix bool // Less than max 56 bits/loop
 	useSeqs  bool // Generate code that uses the `seqs` auxiliary table
+
+	// Set by generateBody once the frame is laid out.
+	tableSlot map[string]Mem // ctx.<table> base pointers, copied to locals at entry
+	iterSlot  Mem            // ctx.iteration, kept in a local for the whole call
 }
 
 func (o options) genDecodeSeqAsm(name string) {
@@ -172,6 +189,27 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 		Load(ctx.Field("llState"), llState)
 		Load(ctx.Field("mlState"), mlState)
 		Load(ctx.Field("ofState"), ofState)
+
+		// The table base pointers and the iteration counter live in ctx, and
+		// the loop cannot spare registers for them. Reading them through ctx
+		// costs a dependent pair of loads (ctx from the frame, then the field)
+		// at every use -- three tables plus two counter accesses per
+		// sequence. A local slot is one load. The counter is written back to
+		// ctx on every exit where the caller reads it (see returnWithCode).
+		o.tableSlot = make(map[string]Mem)
+		for _, table := range []string{"llTable", "mlTable", "ofTable"} {
+			tmp := GP64()
+			Load(ctx.Field(table).Base(), tmp)
+			slot := AllocLocal(8)
+			MOVQ(tmp, slot)
+			o.tableSlot[table] = slot
+		}
+		{
+			tmp := GP64()
+			Load(ctx.Field("iteration"), tmp)
+			o.iterSlot = AllocLocal(8)
+			MOVQ(tmp, o.iterSlot)
+		}
 
 		if o.useSeqs {
 			seqBase = GP64()
@@ -245,6 +283,11 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 	}
 
 	// MAIN LOOP:
+	// Align the loop head (and so the function) to 64 bytes. Otherwise it
+	// lands wherever the linker happens to place the function, and the same
+	// code measured ±2% apart between builds that differed only in what
+	// came before it. The padding runs once per call.
+	PCALIGN(U8(64))
 	Label(name + "_main_loop")
 
 	{
@@ -287,14 +330,8 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 		MOVBQZX(R14.As8(), R14)
 	}
 
-	// Reload ctx
-	ctx := Dereference(Param("ctx"))
-	iteration, err := ctx.Field("iteration").Resolve()
-	if err != nil {
-		panic(err)
-	}
 	// if ctx.iteration != 0, do update
-	CMPQ(iteration.Addr, U8(0))
+	CMPQ(o.iterSlot, U8(0))
 	JZ(LabelRef(name + "_skip_update"))
 
 	// Update states, max tablelog 28
@@ -364,7 +401,7 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 	MOVQ(llP, ll)
 
 	// Update length
-	{
+	if o.useSeqs {
 		length := GP64()
 		LEAQ(Mem{Base: ml, Index: ll, Scale: 1}, length)
 		s := Dereference(Param("s"))
@@ -374,9 +411,13 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 		}
 		ADDQ(length, seqSizeP.Addr) // s.seqSize += ml + ll
 	}
+	// Otherwise every sequence advances outPosition by exactly ll + ml, so
+	// the sum is recovered once at loop_finished from the position delta
+	// instead of a load/add/store on s.seqSize per sequence. The caller reads
+	// seqSize only on success.
 
 	// Reload ctx
-	ctx = Dereference(Param("ctx"))
+	ctx := Dereference(Param("ctx"))
 	litRemainP, err := ctx.Field("litRemain").Resolve()
 	if err != nil {
 		panic(err)
@@ -407,6 +448,9 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 			JMP(LabelRef("handle_loop"))
 		}
 
+		// The checks above already hold ll, mo and ml in registers; hand
+		// them over rather than reloading the three stack slots.
+		ec.ll, ec.mo, ec.ml = ll, offset, ml
 		executeSingleTriple(&ec, handleLoop)
 	}
 
@@ -414,13 +458,8 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 	if o.useSeqs {
 		ADDQ(U8(seqValsSize), seqBase)
 	}
-	ctx = Dereference(Param("ctx"))
-	iterationP, err := ctx.Field("iteration").Resolve()
-	if err != nil {
-		panic(err)
-	}
 
-	DECQ(iterationP.Addr)
+	DECQ(o.iterSlot)
 	JNS(LabelRef(name + "_main_loop"))
 
 	Label("loop_finished")
@@ -441,6 +480,24 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 	Store(brOffset, br.Field("cursor"))
 
 	if !o.useSeqs {
+		Comment("s.seqSize += outPosition - ctx.outPosition")
+		{
+			ctx := Dereference(Param("ctx"))
+			outPositionP, err := ctx.Field("outPosition").Resolve()
+			if err != nil {
+				panic(err)
+			}
+			s := Dereference(Param("s"))
+			seqSizeP, err := s.Field("seqSize").Resolve()
+			if err != nil {
+				panic(err)
+			}
+			tmp := GP64()
+			MOVQ(ec.outPosition, tmp)
+			SUBQ(outPositionP.Addr, tmp) // ctx.outPosition is still the entry value
+			ADDQ(tmp, seqSizeP.Addr)
+		}
+
 		Comment("Update the context")
 		ctx := Dereference(Param("ctx"))
 		Store(ec.outPosition, ctx.Field("outPosition"))
@@ -530,6 +587,13 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 }
 
 func (o options) returnWithCode(returnCode uint32) {
+	if o.useSeqs {
+		// decode() locates the failing sequence from ctx.iteration.
+		tmp := GP64()
+		MOVQ(o.iterSlot, tmp)
+		ctx := Dereference(Param("ctx"))
+		Store(tmp, ctx.Field("iteration"))
+	}
 	a, err := ReturnIndex(0).Resolve()
 	if err != nil {
 		panic(err)
@@ -602,32 +666,32 @@ func (o options) updateLength(name string, brValue, brBitsRead, state reg.GPVirt
 		ADDQ(BX, res)     // AX - mo + br.getBits(moB)
 		MOVQ(res, out)
 	} else {
+		// Branch-free: the same value as bitReader.getBits for every n the
+		// tables can hold (addBits is at most 30, see fseDecoder.transform),
+		// including n == 0, which yields 0. Reading n bits from the top of
+		// value<<bitsRead is a right shift by 64-n; splitting one bit off
+		// into a fixed shift makes the variable shift 63-n, which stays in
+		// range for n == 0 instead of degenerating to a shift by 64 that x86
+		// and arm64 both mask to 0. The BMI2 twin never checked for overread
+		// here either: the fill preceding each group of reads guarantees the
+		// bits, and a stream that runs dry is reported at the next fill.
 		BX := GP64()
 		CX := reg.CL
 		AX := reg.RAX
 		MOVQ(state, AX.As64()) // So we can grab high bytes.
 		MOVQ(brBitsRead, CX.As64())
 		MOVQ(brValue, BX)
-		SHLQ(CX, BX)               // BX = br.value << br.bitsRead (part of getBits)
-		MOVB(AX.As8H(), CX.As8L()) // CX = moB  (ofState.addBits(), that is byte #1 of moState)
-		SHRQ(U8(32), AX)           // AX = mo (ofState.baselineInt(), that's the higher dword of moState)
-		// If addBits == 0, skip
-		TESTQ(CX.As64(), CX.As64())
-		JZ(LabelRef(name + "_zero"))
-
-		ADDQ(CX.As64(), brBitsRead) // br.bitsRead += n (part of getBits)
-		// If overread, skip
-		CMPQ(brBitsRead, U8(64))
-		JA(LabelRef(name + "_zero"))
-		CMPQ(CX.As64(), U8(64))
-		JAE(LabelRef(name + "_zero"))
-
-		NEGQ(CX.As64()) // CX = 64 - n
-		SHRQ(CX, BX)    // BX = (br.value << br.bitsRead) >> (64 - n) -- getBits() result
-		ADDQ(BX, AX)    // AX - mo + br.getBits(moB)
-
-		Label(name + "_zero")
-		MOVQ(AX, out) // Store result
+		SHLQ(CX, BX)    // BX = br.value << br.bitsRead
+		SHRQ(U8(1), BX) // one bit of the 64-n shift, so the rest is 63-n
+		// Zero-extending write: MOVBLZX is unconditionally correct, avoids the
+		// partial-register merge, and lowers to a single fresh UBFX on arm64.
+		MOVBLZX(AX.As8H(), CX.As32()) // CX = n = addBits (byte #1 of the state)
+		SHRQ(U8(32), AX)              // AX = baseline (the higher dword of the state)
+		ADDQ(CX.As64(), brBitsRead)   // br.bitsRead += n
+		XORQ(U8(63), CX.As64())       // CX = 63 - n
+		SHRQ(CX, BX)                  // BX = br.getBits(n)
+		ADDQ(BX, AX)                  // AX = baseline + br.getBits(n)
+		MOVQ(AX, out)                 // Store result
 	}
 }
 
@@ -657,12 +721,7 @@ func (o options) updateState(state, brValue, brBitsRead reg.GPVirtual, table str
 	// Load table pointer
 	tablePtr := GP64()
 	Comment("Load ctx." + table)
-	ctx := Dereference(Param("ctx"))
-	tableA, err := ctx.Field(table).Base().Resolve()
-	if err != nil {
-		panic(err)
-	}
-	MOVQ(tableA.Addr, tablePtr)
+	MOVQ(o.tableSlot[table], tablePtr)
 
 	// Check if below tablelog
 	assert(func(ok LabelRef) {
@@ -683,12 +742,7 @@ func (o options) nextState(state, lowBits reg.GPVirtual, table string) {
 	// Load table pointer
 	tablePtr := GP64()
 	Comment("Load ctx." + table)
-	ctx := Dereference(Param("ctx"))
-	tableA, err := ctx.Field(table).Base().Resolve()
-	if err != nil {
-		panic(err)
-	}
-	MOVQ(tableA.Addr, tablePtr)
+	MOVQ(o.tableSlot[table], tablePtr)
 
 	// Check if below tablelog
 	assert(func(ok LabelRef) {
@@ -699,26 +753,31 @@ func (o options) nextState(state, lowBits reg.GPVirtual, table string) {
 	MOVQ(Mem{Base: tablePtr, Index: DX, Scale: 8}, state)
 }
 
-// getBits will return nbits bits from brValue.
+// getBits will return nbits bits from brValue. nBits must be below 64.
+// The generic path clobbers nBits.
 func (o options) getBits(nBits, brValue, brBitsRead reg.GPVirtual) reg.GPVirtual {
 	BX := GP64()
 	CX := reg.CL
 
-	LEAQ(Mem{Base: brBitsRead, Index: nBits, Scale: 1}, CX.As64())
-	MOVQ(brValue, BX)
-	MOVQ(CX.As64(), brBitsRead)
-	ROLQ(CX, BX)
-
-	// BX &= (1<<nBits) - 1
 	if o.bmi2 {
-		BZHIQ(nBits, BX, BX)
+		LEAQ(Mem{Base: brBitsRead, Index: nBits, Scale: 1}, CX.As64())
+		MOVQ(brValue, BX)
+		MOVQ(CX.As64(), brBitsRead)
+		ROLQ(CX, BX)
+		BZHIQ(nBits, BX, BX) // BX &= (1<<nBits) - 1
 	} else {
-		mask := GP32()
-		MOVL(U32(1), mask)
-		MOVB(nBits.As8(), CX)
-		SHLL(CX, mask)
-		DECL(mask)
-		ANDQ(mask.As64(), BX)
+		// Same shape as updateLength: shift the wanted bits to the top, then
+		// down by 64-n as a fixed 1 plus a variable 63-n, which is in range
+		// for n == 0. That replaces the rotate and the (1<<n)-1 mask build,
+		// and on arm64 lowers to plain three-operand shifts.
+		MOVQ(brBitsRead, CX.As64())
+		MOVQ(brValue, BX)
+		SHLQ(CX, BX)
+		SHRQ(U8(1), BX)
+		ADDQ(nBits, brBitsRead)
+		XORQ(U8(63), nBits) // 63 - n
+		MOVQ(nBits, CX.As64())
+		SHRQ(CX, BX)
 	}
 	return BX
 }
@@ -989,6 +1048,41 @@ func (e executeSimple) generateProcedure(name string) {
 	histBase := GP64()
 	histLen := GP64()
 
+	// Match-source prefetch. seqVals already holds every sequence of the
+	// block, so a running sum of ll+ml over the next prefetchDist entries
+	// names the output position each future match is copied to, and that
+	// position minus mo names its source. Touch the source (both halves of
+	// a possibly line-straddling copy) prefetchDist sequences before the
+	// copy needs it.
+	//
+	// The helper costs about a quarter of an iteration on data with nothing
+	// to hide (small windows), so the caller switches it per call through
+	// ctx.prefetch, which folds into the bound check below: with the
+	// prefetch off, the end pointer is the start pointer and every helper
+	// takes its skip branch.
+	//
+	// Register budget: the copy code already peaks at the full register
+	// file and avo has no spilling, so any new loop-carried register is a
+	// generate-time failure (seen with three, two and one). Nothing new is
+	// loop-carried in a register. The prefetch cursor always sits exactly
+	// 24*prefetchDist bytes ahead of seqsBase, so it is a displacement; the
+	// loop-invariant end pointer and the running output position live in
+	// stack slots, reloaded (and the latter stored back) by the helper, three
+	// L1 accesses per sequence.
+	//
+	// A match whose offset reaches past the start of out lives in the
+	// separate history buffer (streaming decode; DecodeAll keeps the whole
+	// frame in out and never takes this path). Its source is histEnd -
+	// (mo - pos), which is (q - mo) + (histEnd - outStart) for q the match's
+	// absolute output pointer: a fixed offset from the in-out address, so
+	// the helper redirects with one compare and one add. Left as garbage
+	// addresses below out, those prefetches cost a page walk each and made
+	// the small-block seqs.zip benchmark 70% slower.
+	seqsEndSlot := AllocLocal(8)
+	pfOutSlot := AllocLocal(8)
+	outStartSlot := AllocLocal(8)
+	histSkewSlot := AllocLocal(8)
+
 	{
 		ctx := Dereference(Param("ctx"))
 		tmp := GP64()
@@ -996,6 +1090,19 @@ func (e executeSimple) generateProcedure(name string) {
 		TESTQ(seqsLen, seqsLen)
 		JZ(LabelRef("empty_seqs"))
 		Load(ctx.Field("seqs").Base(), seqsBase)
+		{
+			Comment("seqsEnd = seqsBase + 24 * len(seqs) if ctx.prefetch, else seqsBase (prefetch off)")
+			seqsEnd := GP64()
+			MOVQ(seqsBase, seqsEnd)
+			Load(ctx.Field("prefetch"), tmp)
+			TESTQ(tmp, tmp)
+			JZ(LabelRef("prefetch_off"))
+			LEAQ(Mem{Base: seqsLen, Index: seqsLen, Scale: 2}, seqsEnd) // * 3
+			SHLQ(U8(3), seqsEnd)                                        // * 8
+			ADDQ(seqsBase, seqsEnd)
+			Label("prefetch_off")
+			MOVQ(seqsEnd, seqsEndSlot)
+		}
 		Load(ctx.Field("seqIndex"), seqIndex)
 		Load(ctx.Field("out").Base(), outBase)
 		Load(ctx.Field("literals").Base(), literals)
@@ -1015,7 +1122,68 @@ func (e executeSimple) generateProcedure(name string) {
 		ADDQ(outPosition, outBase)
 	}
 
+	var prefetch func(n int, alignAfter bool)
+	{
+		MOVQ(outBase, pfOutSlot)
+		{
+			t := GP64()
+			MOVQ(outBase, t)
+			SUBQ(outPosition, t) // &out[0]
+			MOVQ(t, outStartSlot)
+			NEGQ(t)
+			ADDQ(histBase, t) // histEnd - &out[0]
+			MOVQ(t, histSkewSlot)
+		}
+		// prefetch touches the source of the sequence n entries past
+		// seqsBase, if there is one, and advances the pending output
+		// position past it. alignAfter aligns the instruction after it, which
+		// is where its skip label lands.
+		prefetch = func(n int, alignAfter bool) {
+			skip := fmt.Sprintf("prefetch_skip_%d", n)
+			seq := Mem{Base: seqsBase, Disp: n * seqValsSize}
+			v := GP64()
+			t := GP64()
+			MOVQ(seqsEndSlot, v)
+			LEAQ(seq, t)
+			CMPQ(t, v)
+			JAE(LabelRef(skip))
+			inOut := fmt.Sprintf("prefetch_in_out_%d", n)
+			w := GP64()
+			MOVQ(pfOutSlot, t)
+			MOVQ(seq.Offset(0*8), v) // ll
+			ADDQ(v, t)               // t = the match's output pointer
+			MOVQ(t, w)
+			MOVQ(seq.Offset(2*8), v) // mo
+			SUBQ(v, w)               // w = its source, if inside out
+			MOVQ(outStartSlot, v)
+			CMPQ(w, v)
+			JAE(LabelRef(inOut))
+			MOVQ(histSkewSlot, v)
+			ADDQ(v, w) // redirect into the history buffer
+			Label(inOut)
+			PREFETCHT0(Mem{Base: w})
+			PREFETCHT0(Mem{Base: w, Disp: 64})
+			MOVQ(seq.Offset(1*8), v) // ml
+			ADDQ(v, t)               // past the match
+			MOVQ(t, pfOutSlot)
+			if alignAfter {
+				// PCALIGN goes before the label, never after it: a label on
+				// a PCALIGN makes the amd64 assembler jump to the wrong place
+				// (Go 1.25 and older, golang/go#74648) or loop forever when
+				// it has to widen a branch (Go 1.26 and newer).
+				PCALIGN(U8(64))
+			}
+			Label(skip)
+		}
+		Comment("Prime the prefetch window")
+		// The last one aligns the loop head to 64 bytes; see generateBody.
+		for n := 0; n < prefetchDist; n++ {
+			prefetch(n, n == prefetchDist-1)
+		}
+	}
+
 	Label("main_loop")
+	prefetch(prefetchDist, false)
 
 	moPtr := Mem{Base: seqsBase, Disp: 2 * 8}
 	mlPtr := Mem{Base: seqsBase, Disp: 1 * 8}
@@ -1090,6 +1258,10 @@ type executeSingleTripleContext struct {
 	outBase     reg.GPVirtual
 	outPosition reg.GPVirtual
 
+	// ll, mo and ml, when the caller already holds them in registers;
+	// otherwise nil and loaded from the pointers above.
+	ll, mo, ml reg.GPVirtual
+
 	// values used when useSeqs is true
 	histBase   reg.GPVirtual
 	histLen    reg.GPVirtual
@@ -1105,19 +1277,37 @@ type executeSingleTripleContext struct {
 // executeSingleTriple performs copy from literals and history according
 // to the decoded values ll, mo and ml.
 func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handleLoop func()) {
-	ll := GP64()
-	MOVQ(c.llPtr, ll)
-	mo := GP64()
-	MOVQ(c.moPtr, mo)
-	ml := GP64()
-	MOVQ(c.mlPtr, ml)
+	ll, mo, ml := c.ll, c.mo, c.ml
+	if ll == nil {
+		ll = GP64()
+		MOVQ(c.llPtr, ll)
+	}
+	if mo == nil {
+		mo = GP64()
+		MOVQ(c.moPtr, mo)
+	}
+	if ml == nil {
+		ml = GP64()
+		MOVQ(c.mlPtr, ml)
+	}
 
 	if !e.useSeqs {
 		Comment("Check if we have enough space in s.out")
 		{
-			// baseAfterCopy = ll + ml + c.outBase
+			// baseAfterCopy = ll + ml + c.outBase (+ compressedBlockOverAlloc
+			// on the unsafe path, folded into the LEAQ displacement below).
+			//
+			// The extended copies below write in 16-byte blocks and overrun
+			// the logical end by up to compressedBlockOverAlloc-1 bytes.
+			// Reserve that margin so the overrun stays within cap(s.out);
+			// otherwise a stream whose decoded length lands inside the
+			// over-allocation slack passes this check yet writes past cap.
+			addMargin := 0
+			if !e.safeMem {
+				addMargin = compressedBlockOverAlloc
+			}
 			baseAfterCopy := GP64()
-			LEAQ(Mem{Base: ll, Index: ml, Scale: 1}, baseAfterCopy)
+			LEAQ(Mem{Base: ll, Index: ml, Scale: 1, Disp: addMargin}, baseAfterCopy)
 			ADDQ(c.outBase, baseAfterCopy)
 			CMPQ(baseAfterCopy, c.outEndPtr)
 			JA(LabelRef("error_not_enough_space"))
@@ -1127,13 +1317,22 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 	Comment("Copy literals")
 	Label("copy_literals")
 	{
-		TESTQ(ll, ll)
-		JZ(LabelRef("check_offset"))
-		// TODO: Investigate if it is possible to consistently overallocate literals.
 		if e.safeMem {
+			TESTQ(ll, ll)
+			JZ(LabelRef("check_offset"))
 			e.copyMemoryPrecise("1", c.literals, c.outBase, ll, 1)
 		} else {
-			e.copyMemoryND("1", c.literals, c.outBase, ll)
+			// Measured on the benchdecoder corpus, 68% of sequences have no
+			// literals and 99% have at most 16, so the zero test is a
+			// poorly predicted branch and the block loop nearly always runs
+			// exactly once. Copy the first block unconditionally -- an
+			// empty run copies 16 bytes of slack that the match copy then
+			// overwrites -- and loop only for the long tail. The literal
+			// buffer has compressedBlockOverAlloc readable bytes past its
+			// end and the output has the same slack past ll+ml (see
+			// useSafeDecodeSync / executeSimple), which covers the ll == 0
+			// read and write.
+			e.copyMemoryND16("1", c.literals, c.outBase, ll)
 			ADDQ(ll, c.literals)
 			ADDQ(ll, c.outBase)
 		}
@@ -1251,10 +1450,39 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 			if e.safeMem {
 				e.copyMemoryPrecise("2", src, c.outBase, ml, 1)
 			} else {
-				dst := GP64()
-				MOVQ(c.outBase, dst)
+				// The match length decides how many blocks to copy, and on
+				// data compressed at SpeedBetterCompression 35-80% of matches
+				// are longer than 16 bytes, so a short first block leaves a
+				// poorly predicted exit branch on most sequences. Copy
+				// matchFirstBlock bytes straight-line, then loop in 32-byte
+				// steps; fewer distinct trip counts mean fewer mispredicts.
+				//
+				// All loads are issued before any store, so the copy is
+				// correct for every ml <= mo even when the block reaches
+				// into bytes this copy writes: everything past ml is
+				// garbage that later output overwrites. The overrun is
+				// covered by compressedBlockOverAlloc.
+				var ts []reg.VecVirtual
+				for i := 0; i < matchFirstBlock/16; i++ {
+					t := XMM()
+					MOVUPS(Mem{Base: src, Disp: 16 * i}, t)
+					ts = append(ts, t)
+				}
+				for i, t := range ts {
+					MOVUPS(t, Mem{Base: c.outBase, Disp: 16 * i})
+				}
+				CMPQ(ml, U8(matchFirstBlock))
+				JA(LabelRef("copy_2_long"))
 				ADDQ(ml, c.outBase)
-				e.copyMemory("2", src, dst, ml)
+				JMP(LabelRef("handle_loop"))
+
+				Label("copy_2_long")
+				dst := GP64()
+				LEAQ(Mem{Base: c.outBase, Disp: matchFirstBlock}, dst)
+				ADDQ(ml, c.outBase)
+				ADDQ(U8(matchFirstBlock), src)
+				SUBQ(U8(matchFirstBlock), ml)
+				e.copyMemory32("2", src, dst, ml)
 			}
 
 			JMP(LabelRef("handle_loop"))
@@ -1264,6 +1492,33 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 		Label("copy_overlapping_match")
 		{
 			ADDQ(ml, c.outPosition)
+			// With an offset of at least 16, each 16-byte block reads only
+			// bytes written before it, so it can be copied in blocks like a
+			// non-overlapping match. Repeated content (logs, duplicated
+			// documents) is mostly long overlapping matches at such offsets;
+			// shorter offsets are rare and are copied byte by byte.
+			CMPQ(mo, U8(16))
+			JB(LabelRef("copy_slow_3"))
+			if !e.safeMem {
+				dst := GP64()
+				MOVQ(c.outBase, dst)
+				ADDQ(ml, c.outBase)
+				e.copyMemory("3", src, dst, ml)
+				JMP(LabelRef("handle_loop"))
+			} else {
+				// ml > mo >= 16, so there is at least one whole block.
+				t := XMM()
+				Label("copy_3_blocks")
+				MOVUPS(Mem{Base: src}, t)
+				MOVUPS(t, Mem{Base: c.outBase})
+				ADDQ(U8(16), src)
+				ADDQ(U8(16), c.outBase)
+				SUBQ(U8(16), ml)
+				CMPQ(ml, U8(16))
+				JAE(LabelRef("copy_3_blocks"))
+				TESTQ(ml, ml)
+				JZ(LabelRef("handle_loop"))
+			}
 			e.copyOverlappedMemory("3", src, c.outBase, ml)
 		}
 	}
@@ -1286,24 +1541,49 @@ func (e executeSimple) copyMemory(suffix string, src, dst, length reg.GPVirtual)
 	JHI(LabelRef(label))
 }
 
-// copyMemoryND will copy memory in blocks of 16 bytes,
-// overwriting up to 15 extra bytes.
-// All parameters are preserved.
-func (e executeSimple) copyMemoryND(suffix string, src, dst, length reg.GPVirtual) {
+// copyMemory32 is copyMemory in 32-byte steps (two loads, then two stores),
+// overwriting up to 31 extra bytes.
+func (e executeSimple) copyMemory32(suffix string, src, dst, length reg.GPVirtual) {
 	label := "copy_" + suffix
+
+	Label(label)
+	t0, t1 := XMM(), XMM()
+	MOVUPS(Mem{Base: src}, t0)
+	MOVUPS(Mem{Base: src, Disp: 16}, t1)
+	MOVUPS(t0, Mem{Base: dst})
+	MOVUPS(t1, Mem{Base: dst, Disp: 16})
+	ADDQ(U8(32), src)
+	ADDQ(U8(32), dst)
+	SUBQ(U8(32), length)
+	// jump if (CF == 0 and ZF == 0).
+	JHI(LabelRef(label))
+}
+
+// copyMemoryND16 copies the first 16-byte block unconditionally and the
+// remaining blocks only when length > 16, so the common short case has one
+// not-taken branch and no loop. It overwrites up to 16 bytes past length
+// (a zero length still copies one block). All parameters are preserved.
+func (e executeSimple) copyMemoryND16(suffix string, src, dst, length reg.GPVirtual) {
+	label := "copy_" + suffix
+	end := LabelRef(label + "_end")
+
+	t := XMM()
+	MOVUPS(Mem{Base: src}, t)
+	MOVUPS(t, Mem{Base: dst})
+	CMPQ(length, U8(16))
+	JBE(end)
 
 	ofs := GP64()
 	s := Mem{Base: src, Index: ofs, Scale: 1}
 	d := Mem{Base: dst, Index: ofs, Scale: 1}
-
-	XORQ(ofs, ofs)
+	MOVQ(U32(16), ofs)
 	Label(label)
-	t := XMM()
 	MOVUPS(s, t)
 	MOVUPS(t, d)
 	ADDQ(U8(16), ofs)
 	CMPQ(ofs, length)
 	JB(LabelRef(label))
+	Label(label + "_end")
 }
 
 // copyMemoryPrecise will copy memory in blocks of 16 bytes,
@@ -1378,7 +1658,7 @@ func (e executeSimple) copyMemoryPrecise(suffix string, src, dst, length reg.GPV
 		}
 
 		Label(name + "move_3")
-		MOVW(Mem{Base: src}, AX.As16())
+		MOVWQZX(Mem{Base: src}, AX.As64())
 		MOVB(Mem{Base: src, Disp: 2}, CX.As8())
 		MOVW(AX.As16(), Mem{Base: dst})
 		MOVB(CX.As8(), Mem{Base: dst, Disp: 2})
@@ -1414,7 +1694,7 @@ func (e executeSimple) copyOverlappedMemory(suffix string, src, dst, length reg.
 	tmp := GP64()
 
 	Label(label)
-	MOVB(Mem{Base: src}, tmp.As8())
+	MOVBQZX(Mem{Base: src}, tmp) // fresh full-register def; avoids a false RMW dependency on tmp's stale upper bits across iterations
 	MOVB(tmp.As8(), Mem{Base: dst})
 	INCQ(src)
 	INCQ(dst)

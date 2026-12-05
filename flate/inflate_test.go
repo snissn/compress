@@ -5,14 +5,134 @@
 package flate
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 )
+
+// partialWriter accepts n bytes on its first call and may also return an
+// error. Later calls report a zero-byte write.
+type partialWriter struct {
+	done bool
+	n    int
+	err  error
+}
+
+func (w *partialWriter) Write(p []byte) (int, error) {
+	if w.done {
+		return 0, nil
+	}
+	w.done = true
+	if len(p) > w.n {
+		p = p[:w.n]
+	}
+	return len(p), w.err
+}
+
+func TestWriteToShortWriteDoesNotReplayData(t *testing.T) {
+	const payload = "hello world, this is a reasonably long payload for flate"
+	wantErr := errors.New("writer failed")
+	for _, tc := range []struct {
+		name    string
+		newW    func() io.Writer
+		want    int64
+		err     error // returned by WriteTo
+		readErr error // returned by a later Read
+	}{
+		{"one byte, no error", func() io.Writer { return &partialWriter{n: 1} }, 1, io.ErrShortWrite, io.ErrShortWrite},
+		{"zero bytes, no error", func() io.Writer { return &partialWriter{n: 0} }, 0, io.ErrShortWrite, io.ErrShortWrite},
+		{"one byte with error", func() io.Writer { return &partialWriter{n: 1, err: wantErr} }, 1, wantErr, wantErr},
+		{"zero bytes with error", func() io.Writer { return &partialWriter{n: 0, err: wantErr} }, 0, wantErr, wantErr},
+		{"writer returns EOF", func() io.Writer { return &partialWriter{n: 1, err: io.EOF} }, 1, io.EOF, io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			w, err := NewWriter(&buf, DefaultCompression)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(payload)); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			r := NewReader(bytes.NewReader(buf.Bytes()))
+			n, err := r.(io.WriterTo).WriteTo(tc.newW())
+			if n != tc.want {
+				t.Errorf("WriteTo wrote %d bytes, want %d", n, tc.want)
+			}
+			if err != tc.err {
+				t.Fatalf("got %v, want %v", err, tc.err)
+			}
+			// The buffered output must not be handed out a second time by Read.
+			p := make([]byte, 256)
+			got, err := r.Read(p)
+			if got != 0 {
+				t.Errorf("Read returned %d bytes after the failed write: %q", got, p[:got])
+			}
+			if err != tc.readErr {
+				t.Errorf("Read got %v, want %v", err, tc.readErr)
+			}
+			// A fresh reader must not let io.ReadAll report success on
+			// truncated output either.
+			r2 := NewReader(bytes.NewReader(buf.Bytes()))
+			if _, err := r2.(io.WriterTo).WriteTo(tc.newW()); err != tc.err {
+				t.Fatalf("second WriteTo got %v, want %v", err, tc.err)
+			}
+			if _, err := io.ReadAll(r2); err == nil {
+				t.Error("io.ReadAll reported success after the failed write")
+			}
+		})
+	}
+}
+
+func TestTruncatedDeflateReportsUnexpectedEOF(t *testing.T) {
+	stream, err := hex.DecodeString("ca48cdc9c95728cf2fca495118658fb2a9c5060c00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	readers := map[string]func([]byte) io.Reader{
+		"bytes.Reader":   func(b []byte) io.Reader { return bytes.NewReader(b) },
+		"bytes.Buffer":   func(b []byte) io.Reader { return bytes.NewBuffer(b) },
+		"strings.Reader": func(b []byte) io.Reader { return strings.NewReader(string(b)) },
+		"bufio.Reader":   func(b []byte) io.Reader { return bufio.NewReader(bytes.NewReader(b)) },
+		"generic Reader": func(b []byte) io.Reader { return struct{ Reader }{bytes.NewReader(b)} },
+	}
+	for name, makeReader := range readers {
+		t.Run(name, func(t *testing.T) {
+			for cut := 1; cut < len(stream); cut++ {
+				for _, copyOutput := range []bool{false, true} {
+					reader := NewReader(makeReader(stream[:cut]))
+					var readErr error
+					if copyOutput {
+						_, readErr = io.Copy(io.Discard, reader)
+					} else {
+						_, readErr = io.ReadAll(reader)
+					}
+					reader.Close()
+					if readErr != io.ErrUnexpectedEOF {
+						t.Errorf("cut at %d, copy=%v: got %v, want io.ErrUnexpectedEOF", cut, copyOutput, readErr)
+					}
+				}
+			}
+			reader := NewReader(makeReader(stream))
+			decoded, err := io.ReadAll(reader)
+			reader.Close()
+			if err != nil || !bytes.Equal(decoded, bytes.Repeat([]byte("hello world "), 50)) {
+				t.Errorf("complete stream: %d decoded bytes, error %v", len(decoded), err)
+			}
+		})
+	}
+}
 
 func TestReset(t *testing.T) {
 	ss := []string{
@@ -37,7 +157,7 @@ func TestReset(t *testing.T) {
 
 	for i, s := range ss {
 		if s != inflated[i].String() {
-			t.Errorf("inflated[%d]:\ngot  %q\nwant %q", i, inflated[i], s)
+			t.Errorf("inflated[%d]:\ngot  %q\nwant %q", i, inflated[i].String(), s)
 		}
 	}
 }
@@ -94,7 +214,7 @@ func TestResetDict(t *testing.T) {
 
 	for i, s := range ss {
 		if s != inflated[i].String() {
-			t.Errorf("inflated[%d]:\ngot  %q\nwant %q", i, inflated[i], s)
+			t.Errorf("inflated[%d]:\ngot  %q\nwant %q", i, inflated[i].String(), s)
 		}
 	}
 }
@@ -278,6 +398,199 @@ func TestWriteTo(t *testing.T) {
 	}
 	if !bytes.Equal(wtbuf.Bytes(), input) {
 		t.Fatal("output did not match input")
+	}
+}
+
+func TestInflateCheckpointResume(t *testing.T) {
+	// Compress a moderately large, varied input so the deflate writer emits
+	// multiple blocks. Most boundaries land on non-byte-aligned bit positions,
+	// which exercises BitOffset on resume.
+	raw := make([]byte, 0, 256<<10)
+	for range 4000 {
+		raw = append(raw, "the quick brown fox jumps over the lazy dog "...)
+		raw = append(raw, "Lorem ipsum dolor sit amet, consectetur "...)
+	}
+
+	var compressed bytes.Buffer
+	w, err := NewWriter(&compressed, DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Flushing adds stored blocks, which checkpoints after them must account for.
+	for i := 0; i < len(raw); i += 64 << 10 {
+		if _, err := w.Write(raw[i:min(i+64<<10, len(raw))]); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	type cpRec struct {
+		cp     InflateCheckpoint
+		window []byte
+	}
+	var cps []cpRec
+	var seenFinal bool
+	var final InflateCheckpoint
+	cb := func(cp InflateCheckpoint) {
+		if cp.Final {
+			if seenFinal {
+				t.Fatalf("final callback called twice")
+			}
+			seenFinal = true
+			final = cp
+			final.Window = bytes.Clone(cp.Window)
+			return
+		}
+		// Window is reused between callbacks, copy it.
+		cps = append(cps, cpRec{cp: cp, window: append([]byte(nil), cp.Window...)})
+	}
+
+	r := NewReaderOpts(bytes.NewReader(compressed.Bytes()), WithEobCallback(cb))
+	decoded, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !bytes.Equal(decoded, raw) {
+		t.Fatalf("decoded mismatch: %d vs %d", len(decoded), len(raw))
+	}
+	if len(cps) < 2 {
+		t.Fatalf("expected multiple non-final block callbacks, got %d", len(cps))
+	}
+	t.Logf("got %d block(s)", len(cps))
+
+	// Offsets must be monotonically non-decreasing.
+	for i := 1; i < len(cps); i++ {
+		prev, cur := cps[i-1].cp, cps[i].cp
+		if cur.UncompressedOffset < prev.UncompressedOffset {
+			t.Errorf("UncompressedOffset regressed at %d: %d -> %d", i, prev.UncompressedOffset, cur.UncompressedOffset)
+		}
+		pbits := prev.CompressedOffset*8 + int64(prev.BitOffset)
+		cbits := cur.CompressedOffset*8 + int64(cur.BitOffset)
+		if cbits < pbits {
+			t.Errorf("CompressedOffset regressed at %d: %d -> %d", i, pbits, cbits)
+		}
+	}
+
+	// Resume from every non-final checkpoint.
+	sawBitOffset := false
+	for i, rec := range cps {
+		cp := rec.cp
+		cp.Window = rec.window
+		if cp.BitOffset != 0 {
+			sawBitOffset = true
+		}
+		src := compressed.Bytes()[cp.CompressedOffset:]
+		rr := NewReaderOpts(bytes.NewReader(src), WithResumeFrom(cp))
+		got, err := io.ReadAll(rr)
+		if err != nil {
+			t.Errorf("resume %d (CompOff=%d BitOff=%d): %v", i, cp.CompressedOffset, cp.BitOffset, err)
+			continue
+		}
+		want := raw[cp.UncompressedOffset:]
+		if !bytes.Equal(got, want) {
+			t.Errorf("resume %d: output mismatch (%d vs %d bytes)", i, len(got), len(want))
+		}
+	}
+	if !sawBitOffset {
+		t.Errorf("no non-zero BitOffset checkpoints — BitOffset resume path not exercised")
+	}
+
+	// The final checkpoint has nothing left to decode and must not read past the stream.
+	in := bytes.NewReader(append(bytes.Clone(compressed.Bytes()[final.CompressedOffset:]), "trailer"...))
+	got, err := io.ReadAll(NewReaderOpts(in, WithResumeFrom(final)))
+	if err != nil || len(got) != 0 || in.Len() != len("trailer") {
+		t.Errorf("resume from final: %d bytes, err %v, %d of trailer left", len(got), err, in.Len())
+	}
+}
+
+func TestInflateCheckpointResetCP(t *testing.T) {
+	// Verify ResetCP applies a checkpoint to an existing reader.
+	var raw []byte
+	for range 4000 {
+		raw = append(raw, "the quick brown fox jumps over the lazy dog "...)
+		raw = append(raw, "Lorem ipsum dolor sit amet, consectetur "...)
+	}
+
+	var compressed bytes.Buffer
+	w, err := NewWriter(&compressed, DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(raw)
+	w.Close()
+
+	var cps []InflateCheckpoint
+	var seenFinal bool
+	cb := func(cp InflateCheckpoint) {
+		if cp.Final {
+			if seenFinal {
+				t.Fatalf("final callback called twice")
+			}
+			seenFinal = true
+			return
+		}
+		cp.Window = append([]byte(nil), cp.Window...)
+		cps = append(cps, cp)
+	}
+	r := NewReaderOpts(bytes.NewReader(compressed.Bytes()), WithEobCallback(cb))
+	if _, err := io.ReadAll(r); err != nil {
+		t.Fatal(err)
+	}
+	if len(cps) < 2 {
+		t.Skipf("only %d block(s); need at least 2 for ResetCP test", len(cps))
+	}
+	t.Logf("ResetCP test with %d block(s)", len(cps))
+
+	cp := cps[len(cps)-1]
+	dec, ok := NewReader(nil).(interface {
+		ResetCP(io.Reader, InflateCheckpoint) error
+	})
+	if !ok {
+		t.Fatal("reader does not implement ResetCP")
+	}
+	if err := dec.ResetCP(bytes.NewReader(compressed.Bytes()[cp.CompressedOffset:]), cp); err != nil {
+		t.Fatalf("ResetCP: %v", err)
+	}
+	got, err := io.ReadAll(dec.(io.Reader))
+	if err != nil {
+		t.Fatalf("read after ResetCP: %v", err)
+	}
+	if want := raw[cp.UncompressedOffset:]; !bytes.Equal(got, want) {
+		t.Fatalf("ResetCP output mismatch (%d vs %d bytes)", len(got), len(want))
+	}
+}
+
+func TestInflateCheckpointBadBitOffset(t *testing.T) {
+	var compressed bytes.Buffer
+	w, err := NewWriter(&compressed, DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Write(bytes.Repeat([]byte("the quick brown fox "), 100))
+	w.Close()
+
+	want := CorruptInputError(0)
+	for _, bitOff := range []uint8{8, 9, 255} {
+		cp := InflateCheckpoint{BitOffset: bitOff}
+		r := NewReaderOpts(bytes.NewReader(compressed.Bytes()), WithResumeFrom(cp))
+		if _, err := io.ReadAll(r); err != want {
+			t.Errorf("WithResumeFrom BitOffset %d: got %v, want %v", bitOff, err, want)
+		}
+		dec := NewReader(nil).(interface {
+			io.Reader
+			ResetCP(io.Reader, InflateCheckpoint) error
+		})
+		if err := dec.ResetCP(bytes.NewReader(compressed.Bytes()), cp); err != want {
+			t.Errorf("ResetCP BitOffset %d: got %v, want %v", bitOff, err, want)
+		}
+		if _, err := io.ReadAll(dec); err != want {
+			t.Errorf("Read after ResetCP BitOffset %d: got %v, want %v", bitOff, err, want)
+		}
 	}
 }
 

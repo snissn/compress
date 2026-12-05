@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/snissn/compress/internal/silesiatest"
 )
 
 func TestWriterMemUsage(t *testing.T) {
@@ -288,7 +290,7 @@ func TestWriteError(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewWriter: level %d: %v", l, err)
 			}
-			n, err := copyBuffer(w, bytes.NewBuffer(in), copyBuf)
+			n, err := io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{bytes.NewBuffer(in)}, copyBuf)
 			if err == nil {
 				t.Fatalf("Level %d: Expected an error, writer was %#v", l, ew)
 			}
@@ -335,7 +337,6 @@ func TestWriter_Reset(t *testing.T) {
 	}
 	in := buf.Bytes()
 	for l := range 10 {
-		l := l
 		if testing.Short() && l > 1 {
 			continue
 		}
@@ -427,7 +428,7 @@ func testDeterministic(i int, t *testing.T) {
 	}
 	// Use a very small prime sized buffer.
 	cbuf := make([]byte, 787)
-	_, err = copyBuffer(w, br, cbuf)
+	_, err = io.CopyBuffer(struct{ io.Writer }{w}, struct{ io.Reader }{br}, cbuf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +443,7 @@ func testDeterministic(i int, t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = copyBuffer(w2, br2, cbuf)
+	_, err = io.CopyBuffer(struct{ io.Writer }{w2}, struct{ io.Reader }{br2}, cbuf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -472,39 +473,6 @@ func testDeterministic(i int, t *testing.T) {
 	if !bytes.Equal(b1b, b3b) {
 		t.Errorf("level %d (io.WriterTo) did not produce deterministic result, result mismatch, len(a) = %d, len(b) = %d", i, len(b1b), len(b3b))
 	}
-}
-
-// copyBuffer is a copy of io.CopyBuffer, since we want to support older go versions.
-// This is modified to never use io.WriterTo or io.ReaderFrom interfaces.
-func copyBuffer(dst io.Writer, src io.Reader, buf []byte) (written int64, err error) {
-	if buf == nil {
-		buf = make([]byte, 32*1024)
-	}
-	for {
-		nr, er := src.Read(buf)
-		if nr > 0 {
-			nw, ew := dst.Write(buf[0:nr])
-			if nw > 0 {
-				written += int64(nw)
-			}
-			if ew != nil {
-				err = ew
-				break
-			}
-			if nr != nw {
-				err = io.ErrShortWrite
-				break
-			}
-		}
-		if er == io.EOF {
-			break
-		}
-		if er != nil {
-			err = er
-			break
-		}
-	}
-	return written, err
 }
 
 func BenchmarkCompressAllocations(b *testing.B) {
@@ -542,4 +510,170 @@ func BenchmarkCompressAllocationsSingle(b *testing.B) {
 			w.Close()
 		}
 	})
+}
+
+// TestNonCompressedBlockDoesntAddDict checks that the dictionary isn't sent when
+// sending a non-compressed block. See https://go.dev/issue/80538
+func TestNonCompressedBlockDoesntAddDict(t *testing.T) {
+	data := make([]byte, 763)
+	rand.New(rand.NewSource(42)).Read(data)
+	dict := []byte("0123456789abcdefghij")
+	for l := HuffmanOnly; l <= BestCompression; l++ {
+		t.Run(fmt.Sprintf("level=%d", l), func(t *testing.T) {
+			var b bytes.Buffer
+			w, err := NewWriterDict(&b, l, dict)
+			if err != nil {
+				t.Fatalf("NewWriterDict: %v", err)
+			}
+			if _, err := w.Write(data); err != nil {
+				t.Fatalf("Write: %v", err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			got, err := io.ReadAll(NewReaderDict(&b, dict))
+			if err != nil {
+				t.Fatalf("NewReaderDict: %v", err)
+			}
+			if !bytes.Equal(got, data) {
+				t.Errorf("round trip mismatch: got %d bytes, want %d (dictionary emitted: %v)",
+					len(got), len(data), bytes.HasPrefix(got, dict))
+			}
+			if b.Len() != 0 {
+				t.Errorf("compressed stream not fully consumed: %d bytes left", b.Len())
+			}
+		})
+	}
+}
+
+// TestSilesiaRoundTrip round-trips the Silesia corpus through Writer and
+// Reader at each level, decoding each result with the standard library too,
+// and decodes the standard library's encoding.
+func TestSilesiaRoundTrip(t *testing.T) {
+	in := silesiatest.Tar(t)
+	check := func(t *testing.T, r io.Reader) {
+		t.Helper()
+		got, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, in) {
+			t.Fatal("output differs from input")
+		}
+	}
+	for level := HuffmanOnly; level <= BestCompression; level++ {
+		t.Run(fmt.Sprint("level", level), func(t *testing.T) {
+			var buf bytes.Buffer
+			w, err := NewWriter(&buf, level)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(w, bytes.NewReader(in)); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			check(t, NewReader(bytes.NewReader(buf.Bytes())))
+			check(t, flate.NewReader(bytes.NewReader(buf.Bytes())))
+		})
+	}
+	t.Run("stdlib-encoded", func(t *testing.T) {
+		var buf bytes.Buffer
+		w, err := flate.NewWriter(&buf, flate.DefaultCompression)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(in); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(t, NewReader(&buf))
+	})
+}
+
+type canGetFastGen interface {
+	getFastGen() *fastGen
+}
+
+func (f *fastGen) getFastGen() *fastGen { return f }
+
+// TestDeflateFastFlush_Reset tests that blocks too small to be compressed,
+// which are only added to the match history, keep encoding correct and
+// consistent across a wraparound of the table offset.
+// See https://go.dev/issue/81542.
+func TestDeflateFastFlush_Reset(t *testing.T) {
+	buf := new(bytes.Buffer)
+	for i := range 40000 {
+		fmt.Fprintf(buf, "asdfasdfasdf%d\n", i)
+	}
+	in := buf.Bytes()[:420000]
+
+	// Flush blocks too small for the encoder to emit tokens, with an
+	// occasional block big enough to be matched against them.
+	writeAll := func(t *testing.T, w *Writer) {
+		for i, data := 0, in; len(data) > 0; i++ {
+			n := 12
+			if i%64 == 63 {
+				n = 300
+			}
+			n = min(n, len(data))
+			if _, err := w.Write(data[:n]); err != nil {
+				t.Fatal(err)
+			}
+			data = data[n:]
+			if err := w.Flush(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	for level := 1; level <= 6; level++ {
+		t.Run(fmt.Sprintf("level=%d", level), func(t *testing.T) {
+			// We do an encode with a clean buffer to compare.
+			var want bytes.Buffer
+			w, err := NewWriter(&want, level)
+			if err != nil {
+				t.Fatalf("NewWriter: level %d: %v", level, err)
+			}
+			writeAll(t, w)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// Both encodes would agree on a gap in the history, so check that
+			// the output decodes.
+			dec, err := io.ReadAll(NewReader(bytes.NewReader(want.Bytes())))
+			if err != nil || !bytes.Equal(dec, in) {
+				t.Fatalf("roundtrip failed: %v", err)
+			}
+
+			w, err = NewWriter(io.Discard, level)
+			if err != nil {
+				t.Fatalf("NewWriter: level %d: %v", level, err)
+			}
+			// Skip ahead so that appending the blocks below wraps the history
+			// buffer past bufferReset.
+			for range (bufferReset - 250000) / maxMatchOffset {
+				w.d.fast.Reset()
+			}
+			var got bytes.Buffer
+			w.Reset(&got)
+			fg := w.d.fast.(canGetFastGen).getFastGen()
+			before := fg.cur
+			writeAll(t, w)
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			// The offset only ever grows, except when it is rebased.
+			if fg.cur >= before {
+				t.Fatalf("test did not reach the wraparound, offset went %d -> %d", before, fg.cur)
+			}
+			if !bytes.Equal(got.Bytes(), want.Bytes()) {
+				t.Errorf("output did not match at wraparound, len(want) = %d, len(got) = %d", want.Len(), got.Len())
+			}
+		})
+	}
 }

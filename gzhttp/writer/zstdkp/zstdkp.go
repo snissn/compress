@@ -1,4 +1,4 @@
-// Package zstdkp provides zstd compression through github.com/snissn/compress/zstd.
+// Package zstdkp provides zstd compression through github.com/klauspost/compress/zstd.
 package zstdkp
 
 import (

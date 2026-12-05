@@ -1,6 +1,6 @@
 module github.com/snissn/compress
 
-go 1.23
+go 1.25
 
 retract (
 	// https://github.com/klauspost/compress/issues/1114
