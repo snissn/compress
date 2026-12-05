@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/internal/cpuinfo"
-	"github.com/klauspost/compress/internal/silesiatest"
-	"github.com/klauspost/compress/zip"
+	"github.com/snissn/compress/internal/cpuinfo"
+	"github.com/snissn/compress/internal/silesiatest"
+	"github.com/snissn/compress/zip"
 )
 
 func TestSequenceDecsAdjustOffset(t *testing.T) {

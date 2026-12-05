@@ -5,8 +5,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/klauspost/compress/gzhttp/writer"
-	"github.com/klauspost/compress/gzip"
+	"github.com/snissn/compress/gzhttp/writer"
+	"github.com/snissn/compress/gzip"
 )
 
 // gzipWriterPools stores a sync.Pool for each compression level for reuse of

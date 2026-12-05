@@ -9,7 +9,7 @@ import (
 	"log"
 	"math"
 
-	"github.com/klauspost/compress/internal/le"
+	"github.com/snissn/compress/internal/le"
 )
 
 // enable debug printing

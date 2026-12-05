@@ -10,7 +10,7 @@ import (
 	"math/bits"
 	"sync"
 
-	"github.com/klauspost/compress/fse"
+	"github.com/snissn/compress/fse"
 )
 
 const (

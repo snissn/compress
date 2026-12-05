@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/klauspost/compress/internal/godebug"
+	"github.com/snissn/compress/internal/godebug"
 )
 
 var (

@@ -6,8 +6,8 @@
 package huff0
 
 import (
-	"github.com/klauspost/compress/internal/le"
-	"github.com/klauspost/compress/internal/regmask"
+	"github.com/snissn/compress/internal/le"
+	"github.com/snissn/compress/internal/regmask"
 )
 
 // bitState is a bit writer that stays in registers when passed and

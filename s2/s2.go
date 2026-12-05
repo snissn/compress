@@ -37,7 +37,7 @@ package s2
 import (
 	"hash/crc32"
 
-	"github.com/klauspost/compress/internal/race"
+	"github.com/snissn/compress/internal/race"
 )
 
 /*

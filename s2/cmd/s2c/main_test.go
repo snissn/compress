@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/klauspost/compress/s2"
+	"github.com/snissn/compress/s2"
 )
 
 const s2cTestProcess = "S2C_TEST_PROCESS"

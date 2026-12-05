@@ -13,7 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/klauspost/compress/s2"
+	"github.com/snissn/compress/s2"
 )
 
 const (

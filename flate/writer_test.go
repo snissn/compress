@@ -18,7 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klauspost/compress/internal/silesiatest"
+	"github.com/snissn/compress/internal/silesiatest"
 )
 
 func TestWriterMemUsage(t *testing.T) {

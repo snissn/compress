@@ -4,7 +4,7 @@
 package huff0
 
 import (
-	"github.com/klauspost/compress/internal/cpuinfo"
+	"github.com/snissn/compress/internal/cpuinfo"
 )
 
 // decompress4x_main_loop_amd64 is an x86 assembler implementation

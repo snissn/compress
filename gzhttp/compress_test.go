@@ -20,9 +20,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klauspost/compress/flate"
-	"github.com/klauspost/compress/gzip"
-	"github.com/klauspost/compress/zstd"
+	"github.com/snissn/compress/flate"
+	"github.com/snissn/compress/gzip"
+	"github.com/snissn/compress/zstd"
 )
 
 var (

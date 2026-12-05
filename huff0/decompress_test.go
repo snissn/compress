@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klauspost/compress/internal/cpuinfo"
-	"github.com/klauspost/compress/internal/le"
-	"github.com/klauspost/compress/zip"
+	"github.com/snissn/compress/internal/cpuinfo"
+	"github.com/snissn/compress/internal/le"
+	"github.com/snissn/compress/zip"
 )
 
 func TestDecompress1X(t *testing.T) {

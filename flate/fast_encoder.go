@@ -8,8 +8,8 @@ package flate
 import (
 	"fmt"
 
-	"github.com/klauspost/compress/internal/le"
-	"github.com/klauspost/compress/internal/regmask"
+	"github.com/snissn/compress/internal/le"
+	"github.com/snissn/compress/internal/regmask"
 )
 
 type fastEnc interface {

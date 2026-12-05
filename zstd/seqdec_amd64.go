@@ -5,7 +5,7 @@ package zstd
 import (
 	"math"
 
-	"github.com/klauspost/compress/internal/cpuinfo"
+	"github.com/snissn/compress/internal/cpuinfo"
 )
 
 // The shared decode/decodeSync/executeSimple wrappers and context structs live

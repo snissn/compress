@@ -7,7 +7,7 @@ import (
 	"os"
 	"testing"
 
-	"github.com/klauspost/compress/zstd"
+	"github.com/snissn/compress/zstd"
 )
 
 func TestZStdDict(t *testing.T) {

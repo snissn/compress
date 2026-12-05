@@ -7,8 +7,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/klauspost/compress/internal/cpuinfo"
-	"github.com/klauspost/compress/internal/fuzz"
+	"github.com/snissn/compress/internal/cpuinfo"
+	"github.com/snissn/compress/internal/fuzz"
 )
 
 func FuzzCompress(f *testing.F) {

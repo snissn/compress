@@ -44,11 +44,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/klauspost/compress/gzhttp/writer"
-	"github.com/klauspost/compress/gzhttp/writer/gzkp"
-	"github.com/klauspost/compress/gzhttp/writer/zstdkp"
-	"github.com/klauspost/compress/gzip"
-	"github.com/klauspost/compress/zstd"
+	"github.com/snissn/compress/gzhttp/writer"
+	"github.com/snissn/compress/gzhttp/writer/gzkp"
+	"github.com/snissn/compress/gzhttp/writer/zstdkp"
+	"github.com/snissn/compress/gzip"
+	"github.com/snissn/compress/zstd"
 )
 
 const (

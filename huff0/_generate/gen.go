@@ -8,7 +8,7 @@ import (
 	"fmt"
 	mbits "math/bits"
 
-	_ "github.com/klauspost/compress"
+	_ "github.com/snissn/compress"
 
 	. "github.com/honeycombio/avo/build"
 	. "github.com/honeycombio/avo/operand"
@@ -111,7 +111,7 @@ func outputBoundShift(nSyms int) int {
 // reload's pointer temporary. On arm64, -arm64-promote-stack-slots keeps the
 // slots in registers and folds the reload's slot copies away.
 func (d decompress4x) generateProcedure(name string, nSyms int) {
-	Package("github.com/klauspost/compress/huff0")
+	Package("github.com/snissn/compress/huff0")
 	TEXT(name, 0, "func(ctx* decompress4xContext)")
 	doc := []string{fmt.Sprintf("%s decodes %d symbols per stream per reload from four interleaved huff0 streams.", name, nSyms)}
 	if !d.bmi2 {
@@ -337,7 +337,7 @@ type decompress1x struct {
 // and by the distance to the stream start (each refill reads the 8 bytes
 // below the window and moves it down by at most 7 bytes).
 func (d decompress1x) generateProcedure(name string, nSyms int) {
-	Package("github.com/klauspost/compress/huff0")
+	Package("github.com/snissn/compress/huff0")
 	TEXT(name, 0, "func(ctx* decompress1xContext)")
 	Doc(fmt.Sprintf("%s decodes %d symbols per refill from one huff0 stream.", name, nSyms))
 	Pragma("noescape")

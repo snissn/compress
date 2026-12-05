@@ -11,8 +11,8 @@ import (
 	"io"
 	"math/bits"
 
-	"github.com/klauspost/compress/internal/le"
-	"github.com/klauspost/compress/internal/regmask"
+	"github.com/snissn/compress/internal/le"
+	"github.com/snissn/compress/internal/regmask"
 )
 
 // bitReader reads a bitstream in reverse.

@@ -15,7 +15,7 @@ import (
 	"math/bits"
 	"sync"
 
-	"github.com/klauspost/compress/internal/regmask"
+	"github.com/snissn/compress/internal/regmask"
 )
 
 const (
