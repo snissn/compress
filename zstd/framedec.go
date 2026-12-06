@@ -14,7 +14,7 @@ import (
 )
 
 type frameDec struct {
-	o   decoderOptions
+	o   *decoderOptions
 	crc *xxhash.Digest
 
 	WindowSize uint64
@@ -48,16 +48,12 @@ const (
 	skippableFrameMagic = "\x2a\x4d\x18"
 )
 
-func newFrameDec(o decoderOptions) *frameDec {
-	d := frameDec{}
-	d.setOptions(o)
+func newFrameDec(o *decoderOptions) *frameDec {
+	d := frameDec{o: o}
 	return &d
 }
 
-func (d *frameDec) setOptions(o decoderOptions) {
-	if o.maxWindowSize > o.maxDecodedSize {
-		o.maxWindowSize = o.maxDecodedSize
-	}
+func (d *frameDec) setOptions(o *decoderOptions) {
 	d.o = o
 }
 
