@@ -108,9 +108,10 @@ func walkCheckingMaxSyncLen(t *testing.T, comp, want []byte) map[blockType]int {
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	block := <-dec.decoders
-	defer func() { dec.decoders <- block }()
+	block := dec.acquireBlockDec()
+	defer dec.releaseBlockDec(block)
 	frame := block.localFrame
+	frame.o = dec.publishedOptions.Load()
 	frame.bBuf = comp
 	frame.history.reset()
 	if err := frame.reset(&frame.bBuf); err != nil {
@@ -210,9 +211,10 @@ func checkLiteralSlack(t *testing.T, comp []byte, seen map[literalsBlockType]int
 		t.Fatal(err)
 	}
 	defer dec.Close()
-	block := <-dec.decoders
-	defer func() { dec.decoders <- block }()
+	block := dec.acquireBlockDec()
+	defer dec.releaseBlockDec(block)
 	frame := block.localFrame
+	frame.o = dec.publishedOptions.Load()
 	frame.bBuf = comp
 	frame.history.reset()
 	if err := frame.reset(&frame.bBuf); err != nil {

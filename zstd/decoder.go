@@ -119,14 +119,14 @@ func NewReader(r io.Reader, opts ...DOption) (*Decoder, error) {
 	// Create decoders
 	if o.concurrent == 1 {
 		dec := newBlockDec(o.lowMem)
-		dec.localFrame = newFrameDec(nil)
+		dec.localFrame = newFrameDec(&o)
 		d.useSingleDec = true
 		d.singleDec = dec
 	} else {
 		d.decoders = make(chan *blockDec, o.concurrent)
 		for i := 0; i < o.concurrent; i++ {
 			dec := newBlockDec(o.lowMem)
-			dec.localFrame = newFrameDec(nil)
+			dec.localFrame = newFrameDec(&o)
 			d.decoders <- dec
 		}
 	}
