@@ -30,8 +30,13 @@ type Decoder struct {
 	// publishedOptions contains the current immutable decoder options.
 	publishedOptions atomic.Pointer[decoderOptions]
 
-	// Unreferenced decoders, ready for use.
+	// Unreferenced decoders, ready for use (used when concurrency > 1).
 	decoders chan *blockDec
+
+	// Fast single-slot decoder path when concurrency == 1.
+	useSingleDec bool
+	singleDecMu  sync.Mutex
+	singleDec    *blockDec
 
 	// Current read position used for Reader functionality.
 	current decoderState
@@ -111,14 +116,21 @@ func NewReader(r io.Reader, opts ...DOption) (*Decoder, error) {
 	if o.dicts == nil {
 		o.dicts = make(map[uint32]*dict)
 	}
+	o.finalize()
 
 	// Create decoders
-	d.decoders = make(chan *blockDec, o.concurrent)
-	for i := 0; i < o.concurrent; i++ {
+	if o.concurrent == 1 {
 		dec := newBlockDec(o.lowMem)
-		dec.localFrame = newFrameDec(o)
-		dec.localFrame.o.dicts = nil
-		d.decoders <- dec
+		dec.localFrame = newFrameDec(nil)
+		d.useSingleDec = true
+		d.singleDec = dec
+	} else {
+		d.decoders = make(chan *blockDec, o.concurrent)
+		for i := 0; i < o.concurrent; i++ {
+			dec := newBlockDec(o.lowMem)
+			dec.localFrame = newFrameDec(nil)
+			d.decoders <- dec
+		}
 	}
 	d.publishedOptions.Store(&o)
 
@@ -189,7 +201,7 @@ func (d *Decoder) Reset(r io.Reader) error {
 
 	d.syncStream.br.r = nil
 	if d.frame != nil {
-		d.frame.o.dicts = nil
+		d.frame.o = nil
 	}
 	if r == nil {
 		d.current.err = ErrDecoderNilInput
@@ -200,7 +212,7 @@ func (d *Decoder) Reset(r io.Reader) error {
 		return nil
 	}
 
-	o := *d.publishedOptions.Load()
+	o := d.publishedOptions.Load()
 
 	// If bytes buffer and < 5MB, do sync decoding anyway.
 	if bb, ok := r.(byter); ok && bb.Len() < o.decodeBufsBelow && !o.limitToCap {
@@ -290,11 +302,13 @@ func (d *Decoder) ResetWithOptions(r io.Reader, opts ...DOption) error {
 	for _, o := range opts {
 		if err := o(&next); err != nil {
 			next.resetOpt = false
+			next.finalize()
 			d.publishedOptions.Store(&next)
 			return err
 		}
 	}
 	next.resetOpt = false
+	next.finalize()
 	d.publishedOptions.Store(&next)
 	return d.Reset(r)
 }
@@ -312,7 +326,7 @@ func (d *Decoder) drainOutput() {
 		if debugDecoder {
 			printf("re-adding current decoder %p, decoders: %d", d.current.d, len(d.decoders))
 		}
-		d.decoders <- d.current.d
+		d.releaseBlockDec(d.current.d)
 		d.current.d = nil
 		d.current.b = nil
 	}
@@ -374,20 +388,37 @@ func (d *Decoder) DecodeAll(input, dst []byte) ([]byte, error) {
 	if d.bounded != nil {
 		return dst, ErrBoundedMode
 	}
-	if d.decoders == nil {
-		return dst, ErrDecoderClosed
+	var block *blockDec
+	if d.useSingleDec {
+		d.singleDecMu.Lock()
+		block = d.singleDec
+		if block == nil {
+			d.singleDecMu.Unlock()
+			return dst, ErrDecoderClosed
+		}
+		defer d.singleDecMu.Unlock()
+	} else {
+		if d.decoders == nil {
+			return dst, ErrDecoderClosed
+		}
+		block = <-d.decoders
+		defer func() {
+			if debugDecoder {
+				printf("re-adding decoder: %p", block)
+			}
+			d.decoders <- block
+		}()
 	}
 
-	// Grab a block decoder and frame decoder.
-	block := <-d.decoders
+	return d.decodeAllWithBlock(block, input, dst)
+}
+
+func (d *Decoder) decodeAllWithBlock(block *blockDec, input, dst []byte) ([]byte, error) {
 	frame := block.localFrame
-	o := *d.publishedOptions.Load()
-	frame.setOptions(o)
+	o := d.publishedOptions.Load()
+	frame.o = o
 	initialSize := len(dst)
 	defer func() {
-		if debugDecoder {
-			printf("re-adding decoder: %p", block)
-		}
 		block.data = nil
 		frame.rawInput = nil
 		frame.bBuf = nil
@@ -398,13 +429,11 @@ func (d *Decoder) DecodeAll(input, dst []byte) ([]byte, error) {
 			frame.history.decoders.br.in = nil
 			frame.history.decoders.br.cursor = 0
 		}
-		frame.o.dicts = nil
-		d.decoders <- block
+		frame.o = nil
 	}()
 	frame.bBuf = input
 
 	for {
-		frame.history.reset()
 		err := frame.reset(&frame.bBuf)
 		if err != nil {
 			if err == io.EOF {
@@ -415,23 +444,25 @@ func (d *Decoder) DecodeAll(input, dst []byte) ([]byte, error) {
 			}
 			return dst, err
 		}
-		if err = d.setDict(frame); err != nil {
+		dict, err := lookupDict(o, frame.DictionaryID)
+		if err != nil {
 			return nil, err
 		}
-		if frame.WindowSize > frame.o.maxWindowSize {
+		frame.history.resetWithDict(dict)
+		if frame.WindowSize > o.maxWindowSize {
 			if debugDecoder {
-				println("window size exceeded:", frame.WindowSize, ">", frame.o.maxWindowSize)
+				println("window size exceeded:", frame.WindowSize, ">", o.maxWindowSize)
 			}
 			return dst, ErrWindowSizeExceeded
 		}
 		if frame.FrameContentSize != fcsUnknown {
-			if frame.FrameContentSize > frame.o.maxDecodedSize-uint64(len(dst)-initialSize) {
+			if frame.FrameContentSize > o.maxDecodedSize-uint64(len(dst)-initialSize) {
 				if debugDecoder {
-					println("decoder size exceeded; fcs:", frame.FrameContentSize, "> mcs:", frame.o.maxDecodedSize-uint64(len(dst)-initialSize), "len:", len(dst))
+					println("decoder size exceeded; fcs:", frame.FrameContentSize, "> mcs:", o.maxDecodedSize-uint64(len(dst)-initialSize), "len:", len(dst))
 				}
 				return dst, ErrDecoderSizeExceeded
 			}
-			if frame.o.limitToCap && frame.FrameContentSize > uint64(cap(dst)-len(dst)) {
+			if o.limitToCap && frame.FrameContentSize > uint64(cap(dst)-len(dst)) {
 				if debugDecoder {
 					println("decoder size exceeded; fcs:", frame.FrameContentSize, "> (cap-len)", cap(dst)-len(dst))
 				}
@@ -448,14 +479,14 @@ func (d *Decoder) DecodeAll(input, dst []byte) ([]byte, error) {
 			}
 		}
 
-		if cap(dst) == 0 && !frame.o.limitToCap {
+		if cap(dst) == 0 && !o.limitToCap {
 			// Allocate len(input) * 2 by default if nothing is provided
 			// and we didn't get frame content size.
 			size := min(
 				// Cap to 1 MB.
 				len(input)*2, 1<<20)
-			if uint64(size) > frame.o.maxDecodedSize {
-				size = int(frame.o.maxDecodedSize)
+			if uint64(size) > o.maxDecodedSize {
+				size = int(o.maxDecodedSize)
 			}
 			dst = make([]byte, 0, size)
 		}
@@ -464,7 +495,7 @@ func (d *Decoder) DecodeAll(input, dst []byte) ([]byte, error) {
 		if err != nil {
 			return dst, err
 		}
-		if uint64(len(dst)-initialSize) > frame.o.maxDecodedSize {
+		if uint64(len(dst)-initialSize) > o.maxDecodedSize {
 			return dst, ErrDecoderSizeExceeded
 		}
 		if len(frame.bBuf) == 0 {
@@ -551,9 +582,29 @@ func (d *Decoder) nextBlock(blocking bool) (ok bool) {
 	return true
 }
 
+func (d *Decoder) acquireBlockDec() *blockDec {
+	if d.useSingleDec {
+		d.singleDecMu.Lock()
+		return d.singleDec
+	}
+	return <-d.decoders
+}
+
+func (d *Decoder) releaseBlockDec(block *blockDec) {
+	if d.useSingleDec {
+		d.singleDecMu.Unlock()
+		return
+	}
+	d.decoders <- block
+}
+
 func (d *Decoder) nextBlockSync() (ok bool) {
 	if d.current.d == nil {
-		d.current.d = <-d.decoders
+		d.current.d = d.acquireBlockDec()
+		if d.current.d == nil {
+			d.current.err = ErrDecoderClosed
+			return false
+		}
 	}
 	for len(d.current.b) == 0 {
 		if !d.syncStream.inFrame {
@@ -639,7 +690,7 @@ func (d *Decoder) stashDecoder() {
 		if debugDecoder {
 			printf("re-adding current decoder %p", d.current.d)
 		}
-		d.decoders <- d.current.d
+		d.releaseBlockDec(d.current.d)
 		d.current.d = nil
 	}
 }
@@ -659,7 +710,14 @@ func (d *Decoder) Close() {
 		d.streamWg.Wait()
 		d.current.cancel = nil
 	}
-	if d.decoders != nil {
+	if d.useSingleDec {
+		d.singleDecMu.Lock()
+		if d.singleDec != nil {
+			d.singleDec.Close()
+			d.singleDec = nil
+		}
+		d.singleDecMu.Unlock()
+	} else if d.decoders != nil {
 		close(d.decoders)
 		for dec := range d.decoders {
 			dec.Close()
@@ -1008,19 +1066,46 @@ decodeStream:
 	d.frame.history.ring = frameRing
 }
 
-func (d *Decoder) setDict(frame *frameDec) (err error) {
-	dict, ok := frame.o.dicts[frame.DictionaryID]
-	if ok {
-		if debugDecoder {
-			println("setting dict", frame.DictionaryID)
+func lookupDict(o *decoderOptions, dictID uint32) (*dict, error) {
+	if sd := o.singleDict; sd != nil {
+		if dictID == sd.id {
+			return sd, nil
 		}
-		frame.history.setDict(dict)
-	} else if frame.DictionaryID != 0 {
+		if dictID != 0 {
+			return nil, ErrUnknownDictionary
+		}
+		return nil, nil
+	}
+	if len(o.dicts) == 0 {
+		if dictID != 0 {
+			return nil, ErrUnknownDictionary
+		}
+		return nil, nil
+	}
+	dict, ok := o.dicts[dictID]
+	if ok {
+		return dict, nil
+	}
+	if dictID != 0 {
 		// A zero or missing dictionary id is ambiguous:
 		// either dictionary zero, or no dictionary. In particular,
 		// zstd --patch-from uses this id for the source file,
 		// so only return an error if the dictionary id is not zero.
-		err = ErrUnknownDictionary
+		return nil, ErrUnknownDictionary
 	}
-	return err
+	return nil, nil
+}
+
+func (d *Decoder) setDict(frame *frameDec) (err error) {
+	dict, err := lookupDict(frame.o, frame.DictionaryID)
+	if err != nil {
+		return err
+	}
+	if dict != nil {
+		if debugDecoder {
+			println("setting dict", frame.DictionaryID)
+		}
+		frame.history.setDict(dict)
+	}
+	return nil
 }

@@ -21,10 +21,23 @@ type decoderOptions struct {
 	maxDecodedSize  uint64
 	maxWindowSize   uint64
 	dicts           map[uint32]*dict
+	singleDict      *dict
 	ignoreChecksum  bool
 	limitToCap      bool
 	decodeBufsBelow int
 	resetOpt        bool
+}
+
+func (o *decoderOptions) finalize() {
+	if o.maxWindowSize > o.maxDecodedSize {
+		o.maxWindowSize = o.maxDecodedSize
+	}
+	o.singleDict = nil
+	if len(o.dicts) == 1 {
+		for _, v := range o.dicts {
+			o.singleDict = v
+		}
+	}
 }
 
 func (o *decoderOptions) setDefault() {
