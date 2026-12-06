@@ -28,6 +28,7 @@ type decodeSyncAsmContext struct {
 	literals    []byte
 	litPosition int
 	history     []byte
+	dict        []byte
 	windowSize  int
 	ll          int // set on error (not for all errors, please refer to _generate/gen.go)
 	ml          int // set on error (not for all errors, please refer to _generate/gen.go)
@@ -114,11 +115,8 @@ func (s *sequenceDecs) useSafeDecodeSync() bool {
 	return false
 }
 
-// decode sequences from the stream with the provided history but without a dictionary.
+// decode sequences from the stream with the provided history and optional dictionary.
 func (s *sequenceDecs) decodeSyncSimple(hist []byte) (bool, error) {
-	if len(s.dict) > 0 {
-		return false, nil
-	}
 	maxBlockSize := min(s.windowSize, maxCompressedBlockSize)
 	if s.maxSyncLen == 0 && cap(s.out)-len(s.out) < maxBlockSize {
 		return false, nil
@@ -142,6 +140,7 @@ func (s *sequenceDecs) decodeSyncSimple(hist []byte) (bool, error) {
 		literals:    s.literals,
 		windowSize:  s.windowSize,
 		history:     hist,
+		dict:        s.dict,
 	}
 
 	s.seqSize = 0

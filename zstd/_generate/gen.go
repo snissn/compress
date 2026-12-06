@@ -236,6 +236,8 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 			ec.outPosition = GP64()
 			ec.histLenPtr = AllocLocal(8)
 			ec.histBasePtr = AllocLocal(8)
+			ec.dictLenPtr = AllocLocal(8)
+			ec.dictEndPtr = AllocLocal(8)
 			ec.windowSizePtr = AllocLocal(8)
 
 			loadField := func(field gotypes.Component, target Mem) {
@@ -251,11 +253,18 @@ func (o options) generateBody(name string, executeSingleTriple func(ctx *execute
 			loadField(ctx.Field("windowSize"), ec.windowSizePtr)
 			loadField(ctx.Field("history").Base(), ec.histBasePtr)
 			loadField(ctx.Field("history").Len(), ec.histLenPtr)
+			loadField(ctx.Field("dict").Base(), ec.dictEndPtr)
+			loadField(ctx.Field("dict").Len(), ec.dictLenPtr)
 
 			{
 				tmp := GP64()
 				MOVQ(ec.histLenPtr, tmp)
 				ADDQ(tmp, ec.histBasePtr) // Note: we always copy from &hist[len(hist) - v]
+			}
+			{
+				tmp := GP64()
+				MOVQ(ec.dictLenPtr, tmp)
+				ADDQ(tmp, ec.dictEndPtr) // Note: we always copy from &dict[len(dict) - v]
 			}
 
 			Comment("Calculate pointer to s.out[cap(s.out)] (a past-end pointer)")
@@ -1271,6 +1280,8 @@ type executeSingleTripleContext struct {
 	outEndPtr     Mem // pointer to s.out[cap(s.out)]
 	histBasePtr   Mem
 	histLenPtr    Mem
+	dictEndPtr    Mem
+	dictLenPtr    Mem
 	windowSizePtr Mem
 }
 
@@ -1346,22 +1357,22 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 		tmp := GP64()
 		if e.useSeqs {
 			LEAQ(Mem{Base: c.outPosition, Index: c.histLen, Scale: 1}, tmp)
+			CMPQ(mo, tmp)
+			JG(LabelRef("error_match_off_too_big"))
+			CMPQ(mo, c.windowSize)
+			JG(LabelRef("error_match_off_too_big"))
 		} else {
 			MOVQ(c.outPosition, tmp)
 			ADDQ(c.histLenPtr, tmp)
-		}
-		CMPQ(mo, tmp)
-		JG(LabelRef("error_match_off_too_big"))
-
-		if e.useSeqs {
-			CMPQ(mo, c.windowSize)
-		} else {
+			CMPQ(mo, tmp)
+			JG(LabelRef("check_dict"))
 			CMPQ(mo, c.windowSizePtr)
+			JG(LabelRef("error_match_off_too_big"))
 		}
-		JG(LabelRef("error_match_off_too_big"))
 	}
 
 	Comment("Copy match from history")
+	Label("copy_from_history")
 	{
 		v := GP64()
 		MOVQ(mo, v)
@@ -1399,8 +1410,12 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 		        continue
 		    }
 		*/
-		// We know ml will be at least 3, since we didn't copy anything yet.
-		e.copyMemoryPrecise("4", ptr, c.outBase, ml, 3)
+		// When useSeqs is false, a match spanning dict -> hist may arrive with ml < 3.
+		histMinLen := 3
+		if !e.useSeqs {
+			histMinLen = 1
+		}
+		e.copyMemoryPrecise("4", ptr, c.outBase, ml, histMinLen)
 		ADDQ(ml, c.outPosition)
 		// Note: for the current go tests this branch is taken in 99.53% cases,
 		//       this is why we repeat a little code here.
@@ -1520,6 +1535,39 @@ func (e executeSimple) executeSingleTriple(c *executeSingleTripleContext, handle
 				JZ(LabelRef("handle_loop"))
 			}
 			e.copyOverlappedMemory("3", src, c.outBase, ml)
+		}
+	}
+
+	if !e.useSeqs {
+		JMP(LabelRef("handle_loop"))
+
+		Comment("Copy match from dictionary (mo > outPosition + len(hist))")
+		Label("check_dict")
+		{
+			v := GP64()
+			MOVQ(mo, v)
+			SUBQ(c.outPosition, v)
+			SUBQ(c.histLenPtr, v) // v = mo - (outPosition + len(hist)) > 0
+			CMPQ(v, c.dictLenPtr)
+			JG(LabelRef("error_match_off_too_big"))
+
+			ptr := GP64()
+			MOVQ(c.dictEndPtr, ptr)
+			SUBQ(v, ptr) // ptr = &dict[len(dict) - v]
+			CMPQ(ml, v)
+			JG(LabelRef("copy_all_from_dict"))
+
+			// Match lies completely within dictionary (ml >= 3).
+			e.copyMemoryPrecise("dict", ptr, c.outBase, ml, 3)
+			ADDQ(ml, c.outPosition)
+			handleLoop()
+
+			Label("copy_all_from_dict")
+			// Copy remainder of dictionary, then continue into history/out.
+			e.copyMemoryPrecise("dict_all", ptr, c.outBase, v, 1)
+			ADDQ(v, c.outPosition)
+			SUBQ(v, ml)
+			JMP(LabelRef("copy_from_history"))
 		}
 	}
 }
