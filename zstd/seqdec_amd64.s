@@ -2341,7 +2341,7 @@ empty_seqs:
 
 // func sequenceDecs_decodeSync_amd64(s *sequenceDecs, br *bitReader, ctx *decodeSyncAsmContext) int
 // Requires: CMOV, SSE
-TEXT ·sequenceDecs_decodeSync_amd64(SB), $96-32
+TEXT ·sequenceDecs_decodeSync_amd64(SB), $112-32
 	MOVQ    br+8(FP), CX
 	MOVQ    24(CX), DX
 	MOVBQZX 40(CX), BX
@@ -2370,14 +2370,20 @@ TEXT ·sequenceDecs_decodeSync_amd64(SB), $96-32
 	MOVQ    CX, 64(SP)
 	MOVQ    144(AX), R11
 	MOVQ    136(AX), R12
-	MOVQ    200(AX), CX
-	MOVQ    CX, 88(SP)
+	MOVQ    224(AX), CX
+	MOVQ    CX, 104(SP)
 	MOVQ    176(AX), CX
 	MOVQ    CX, 80(SP)
-	MOVQ    184(AX), AX
-	MOVQ    AX, 72(SP)
+	MOVQ    184(AX), CX
+	MOVQ    CX, 72(SP)
+	MOVQ    200(AX), CX
+	MOVQ    CX, 96(SP)
+	MOVQ    208(AX), AX
+	MOVQ    AX, 88(SP)
 	MOVQ    72(SP), AX
 	ADDQ    AX, 80(SP)
+	MOVQ    88(SP), AX
+	ADDQ    AX, 96(SP)
 
 	// Calculate pointer to s.out[cap(s.out)] (a past-end pointer)
 	ADDQ R10, 64(SP)
@@ -2640,11 +2646,12 @@ copy_1_end:
 	MOVQ R12, CX
 	ADDQ 72(SP), CX
 	CMPQ R13, CX
-	JG   error_match_off_too_big
-	CMPQ R13, 88(SP)
+	JG   check_dict
+	CMPQ R13, 104(SP)
 	JG   error_match_off_too_big
 
 	// Copy match from history
+copy_from_history:
 	MOVQ R13, CX
 	SUBQ R12, CX
 	JLS  copy_match
@@ -2672,9 +2679,19 @@ copy_4_loop:
 copy_4_small:
 	CMPQ AX, $0x03
 	JE   copy_4_move_3
+	JB   copy_4_move_1or2
 	CMPQ AX, $0x08
 	JB   copy_4_move_4through7
 	JMP  copy_4_move_8through16
+
+copy_4_move_1or2:
+	MOVB (R14), CL
+	MOVB -1(R14)(AX*1), R13
+	MOVB CL, (R10)
+	MOVB R13, -1(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+	JMP  copy_4_end
 
 copy_4_move_3:
 	MOVWQZX (R14), CX
@@ -2833,6 +2850,138 @@ copy_slow_3:
 	INCQ    R10
 	DECQ    AX
 	JNZ     copy_slow_3
+	JMP     handle_loop
+
+	// Copy match from dictionary (mo > outPosition + len(hist))
+check_dict:
+	MOVQ R13, CX
+	SUBQ R12, CX
+	SUBQ 72(SP), CX
+	CMPQ CX, 88(SP)
+	JG   error_match_off_too_big
+	MOVQ 96(SP), R14
+	SUBQ CX, R14
+	CMPQ AX, CX
+	JG   copy_all_from_dict
+	MOVQ AX, CX
+	SUBQ $0x10, CX
+	JB   copy_dict_small
+
+copy_dict_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R10)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R10
+	SUBQ   $0x10, CX
+	JAE    copy_dict_loop
+	LEAQ   16(R14)(CX*1), R14
+	LEAQ   16(R10)(CX*1), R10
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R10)
+	JMP    copy_dict_end
+
+copy_dict_small:
+	CMPQ AX, $0x03
+	JE   copy_dict_move_3
+	CMPQ AX, $0x08
+	JB   copy_dict_move_4through7
+	JMP  copy_dict_move_8through16
+
+copy_dict_move_3:
+	MOVWQZX (R14), CX
+	MOVB    2(R14), R13
+	MOVW    CX, (R10)
+	MOVB    R13, 2(R10)
+	ADDQ    AX, R14
+	ADDQ    AX, R10
+	JMP     copy_dict_end
+
+copy_dict_move_4through7:
+	MOVL (R14), CX
+	MOVL -4(R14)(AX*1), R13
+	MOVL CX, (R10)
+	MOVL R13, -4(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+	JMP  copy_dict_end
+
+copy_dict_move_8through16:
+	MOVQ (R14), CX
+	MOVQ -8(R14)(AX*1), R13
+	MOVQ CX, (R10)
+	MOVQ R13, -8(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+
+copy_dict_end:
+	ADDQ AX, R12
+	JMP  handle_loop
+
+copy_all_from_dict:
+	MOVQ CX, R15
+	SUBQ $0x10, R15
+	JB   copy_dict_all_small
+
+copy_dict_all_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R10)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R10
+	SUBQ   $0x10, R15
+	JAE    copy_dict_all_loop
+	LEAQ   16(R14)(R15*1), R14
+	LEAQ   16(R10)(R15*1), R10
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R10)
+	JMP    copy_dict_all_end
+
+copy_dict_all_small:
+	CMPQ CX, $0x03
+	JE   copy_dict_all_move_3
+	JB   copy_dict_all_move_1or2
+	CMPQ CX, $0x08
+	JB   copy_dict_all_move_4through7
+	JMP  copy_dict_all_move_8through16
+
+copy_dict_all_move_1or2:
+	MOVB (R14), R15
+	MOVB -1(R14)(CX*1), BP
+	MOVB R15, (R10)
+	MOVB BP, -1(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_3:
+	MOVWQZX (R14), R15
+	MOVB    2(R14), BP
+	MOVW    R15, (R10)
+	MOVB    BP, 2(R10)
+	ADDQ    CX, R14
+	ADDQ    CX, R10
+	JMP     copy_dict_all_end
+
+copy_dict_all_move_4through7:
+	MOVL (R14), R15
+	MOVL -4(R14)(CX*1), BP
+	MOVL R15, (R10)
+	MOVL BP, -4(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_8through16:
+	MOVQ (R14), R15
+	MOVQ -8(R14)(CX*1), BP
+	MOVQ R15, (R10)
+	MOVQ BP, -8(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+
+copy_dict_all_end:
+	ADDQ CX, R12
+	SUBQ CX, AX
+	JMP  copy_from_history
 
 handle_loop:
 	DECQ 32(SP)
@@ -2866,7 +3015,7 @@ loop_finished:
 sequenceDecs_decodeSync_amd64_error_match_len_ofs_mismatch:
 	MOVQ 48(SP), AX
 	MOVQ ctx+16(FP), CX
-	MOVQ AX, 216(CX)
+	MOVQ AX, 240(CX)
 	MOVQ $0x00000001, ret+24(FP)
 	RET
 
@@ -2874,7 +3023,7 @@ sequenceDecs_decodeSync_amd64_error_match_len_ofs_mismatch:
 sequenceDecs_decodeSync_amd64_error_match_len_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ $0x00000002, ret+24(FP)
 	RET
 
@@ -2882,7 +3031,7 @@ sequenceDecs_decodeSync_amd64_error_match_len_too_big:
 error_match_off_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 40(SP), CX
-	MOVQ CX, 224(AX)
+	MOVQ CX, 248(AX)
 	MOVQ R12, 136(AX)
 	MOVQ $0x00000003, ret+24(FP)
 	RET
@@ -2891,7 +3040,7 @@ error_match_off_too_big:
 error_not_enough_literals:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ $0x00000004, ret+24(FP)
 	RET
 
@@ -2904,16 +3053,16 @@ error_overread:
 error_not_enough_space:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ R12, 136(AX)
 	MOVQ $0x00000005, ret+24(FP)
 	RET
 
 // func sequenceDecs_decodeSync_bmi2(s *sequenceDecs, br *bitReader, ctx *decodeSyncAsmContext) int
 // Requires: BMI, BMI2, CMOV, SSE
-TEXT ·sequenceDecs_decodeSync_bmi2(SB), $96-32
+TEXT ·sequenceDecs_decodeSync_bmi2(SB), $112-32
 	MOVQ    br+8(FP), BX
 	MOVQ    24(BX), AX
 	MOVBQZX 40(BX), DX
@@ -2942,14 +3091,20 @@ TEXT ·sequenceDecs_decodeSync_bmi2(SB), $96-32
 	MOVQ    R10, 64(SP)
 	MOVQ    144(CX), R10
 	MOVQ    136(CX), R11
-	MOVQ    200(CX), R12
-	MOVQ    R12, 88(SP)
+	MOVQ    224(CX), R12
+	MOVQ    R12, 104(SP)
 	MOVQ    176(CX), R12
 	MOVQ    R12, 80(SP)
-	MOVQ    184(CX), CX
-	MOVQ    CX, 72(SP)
+	MOVQ    184(CX), R12
+	MOVQ    R12, 72(SP)
+	MOVQ    200(CX), R12
+	MOVQ    R12, 96(SP)
+	MOVQ    208(CX), CX
+	MOVQ    CX, 88(SP)
 	MOVQ    72(SP), CX
 	ADDQ    CX, 80(SP)
+	MOVQ    88(SP), CX
+	ADDQ    CX, 96(SP)
 
 	// Calculate pointer to s.out[cap(s.out)] (a past-end pointer)
 	ADDQ R9, 64(SP)
@@ -3194,11 +3349,12 @@ copy_1_end:
 	MOVQ R11, R12
 	ADDQ 72(SP), R12
 	CMPQ R13, R12
-	JG   error_match_off_too_big
-	CMPQ R13, 88(SP)
+	JG   check_dict
+	CMPQ R13, 104(SP)
 	JG   error_match_off_too_big
 
 	// Copy match from history
+copy_from_history:
 	MOVQ R13, R12
 	SUBQ R11, R12
 	JLS  copy_match
@@ -3226,9 +3382,19 @@ copy_4_loop:
 copy_4_small:
 	CMPQ CX, $0x03
 	JE   copy_4_move_3
+	JB   copy_4_move_1or2
 	CMPQ CX, $0x08
 	JB   copy_4_move_4through7
 	JMP  copy_4_move_8through16
+
+copy_4_move_1or2:
+	MOVB (R14), R12
+	MOVB -1(R14)(CX*1), R13
+	MOVB R12, (R9)
+	MOVB R13, -1(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+	JMP  copy_4_end
 
 copy_4_move_3:
 	MOVWQZX (R14), R12
@@ -3387,6 +3553,138 @@ copy_slow_3:
 	INCQ    R9
 	DECQ    CX
 	JNZ     copy_slow_3
+	JMP     handle_loop
+
+	// Copy match from dictionary (mo > outPosition + len(hist))
+check_dict:
+	MOVQ R13, R12
+	SUBQ R11, R12
+	SUBQ 72(SP), R12
+	CMPQ R12, 88(SP)
+	JG   error_match_off_too_big
+	MOVQ 96(SP), R14
+	SUBQ R12, R14
+	CMPQ CX, R12
+	JG   copy_all_from_dict
+	MOVQ CX, R12
+	SUBQ $0x10, R12
+	JB   copy_dict_small
+
+copy_dict_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R9)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R9
+	SUBQ   $0x10, R12
+	JAE    copy_dict_loop
+	LEAQ   16(R14)(R12*1), R14
+	LEAQ   16(R9)(R12*1), R9
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R9)
+	JMP    copy_dict_end
+
+copy_dict_small:
+	CMPQ CX, $0x03
+	JE   copy_dict_move_3
+	CMPQ CX, $0x08
+	JB   copy_dict_move_4through7
+	JMP  copy_dict_move_8through16
+
+copy_dict_move_3:
+	MOVWQZX (R14), R12
+	MOVB    2(R14), R13
+	MOVW    R12, (R9)
+	MOVB    R13, 2(R9)
+	ADDQ    CX, R14
+	ADDQ    CX, R9
+	JMP     copy_dict_end
+
+copy_dict_move_4through7:
+	MOVL (R14), R12
+	MOVL -4(R14)(CX*1), R13
+	MOVL R12, (R9)
+	MOVL R13, -4(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+	JMP  copy_dict_end
+
+copy_dict_move_8through16:
+	MOVQ (R14), R12
+	MOVQ -8(R14)(CX*1), R13
+	MOVQ R12, (R9)
+	MOVQ R13, -8(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+
+copy_dict_end:
+	ADDQ CX, R11
+	JMP  handle_loop
+
+copy_all_from_dict:
+	MOVQ R12, R15
+	SUBQ $0x10, R15
+	JB   copy_dict_all_small
+
+copy_dict_all_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R9)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R9
+	SUBQ   $0x10, R15
+	JAE    copy_dict_all_loop
+	LEAQ   16(R14)(R15*1), R14
+	LEAQ   16(R9)(R15*1), R9
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R9)
+	JMP    copy_dict_all_end
+
+copy_dict_all_small:
+	CMPQ R12, $0x03
+	JE   copy_dict_all_move_3
+	JB   copy_dict_all_move_1or2
+	CMPQ R12, $0x08
+	JB   copy_dict_all_move_4through7
+	JMP  copy_dict_all_move_8through16
+
+copy_dict_all_move_1or2:
+	MOVB (R14), R15
+	MOVB -1(R14)(R12*1), BP
+	MOVB R15, (R9)
+	MOVB BP, -1(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_3:
+	MOVWQZX (R14), R15
+	MOVB    2(R14), BP
+	MOVW    R15, (R9)
+	MOVB    BP, 2(R9)
+	ADDQ    R12, R14
+	ADDQ    R12, R9
+	JMP     copy_dict_all_end
+
+copy_dict_all_move_4through7:
+	MOVL (R14), R15
+	MOVL -4(R14)(R12*1), BP
+	MOVL R15, (R9)
+	MOVL BP, -4(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_8through16:
+	MOVQ (R14), R15
+	MOVQ -8(R14)(R12*1), BP
+	MOVQ R15, (R9)
+	MOVQ BP, -8(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+
+copy_dict_all_end:
+	ADDQ R12, R11
+	SUBQ R12, CX
+	JMP  copy_from_history
 
 handle_loop:
 	DECQ 32(SP)
@@ -3420,7 +3718,7 @@ loop_finished:
 sequenceDecs_decodeSync_bmi2_error_match_len_ofs_mismatch:
 	MOVQ 48(SP), AX
 	MOVQ ctx+16(FP), CX
-	MOVQ AX, 216(CX)
+	MOVQ AX, 240(CX)
 	MOVQ $0x00000001, ret+24(FP)
 	RET
 
@@ -3428,7 +3726,7 @@ sequenceDecs_decodeSync_bmi2_error_match_len_ofs_mismatch:
 sequenceDecs_decodeSync_bmi2_error_match_len_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ $0x00000002, ret+24(FP)
 	RET
 
@@ -3436,7 +3734,7 @@ sequenceDecs_decodeSync_bmi2_error_match_len_too_big:
 error_match_off_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 40(SP), CX
-	MOVQ CX, 224(AX)
+	MOVQ CX, 248(AX)
 	MOVQ R11, 136(AX)
 	MOVQ $0x00000003, ret+24(FP)
 	RET
@@ -3445,7 +3743,7 @@ error_match_off_too_big:
 error_not_enough_literals:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ $0x00000004, ret+24(FP)
 	RET
 
@@ -3458,16 +3756,16 @@ error_overread:
 error_not_enough_space:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ R11, 136(AX)
 	MOVQ $0x00000005, ret+24(FP)
 	RET
 
 // func sequenceDecs_decodeSync_safe_amd64(s *sequenceDecs, br *bitReader, ctx *decodeSyncAsmContext) int
 // Requires: CMOV, SSE
-TEXT ·sequenceDecs_decodeSync_safe_amd64(SB), $96-32
+TEXT ·sequenceDecs_decodeSync_safe_amd64(SB), $112-32
 	MOVQ    br+8(FP), CX
 	MOVQ    24(CX), DX
 	MOVBQZX 40(CX), BX
@@ -3496,14 +3794,20 @@ TEXT ·sequenceDecs_decodeSync_safe_amd64(SB), $96-32
 	MOVQ    CX, 64(SP)
 	MOVQ    144(AX), R11
 	MOVQ    136(AX), R12
-	MOVQ    200(AX), CX
-	MOVQ    CX, 88(SP)
+	MOVQ    224(AX), CX
+	MOVQ    CX, 104(SP)
 	MOVQ    176(AX), CX
 	MOVQ    CX, 80(SP)
-	MOVQ    184(AX), AX
-	MOVQ    AX, 72(SP)
+	MOVQ    184(AX), CX
+	MOVQ    CX, 72(SP)
+	MOVQ    200(AX), CX
+	MOVQ    CX, 96(SP)
+	MOVQ    208(AX), AX
+	MOVQ    AX, 88(SP)
 	MOVQ    72(SP), AX
 	ADDQ    AX, 80(SP)
+	MOVQ    88(SP), AX
+	ADDQ    AX, 96(SP)
 
 	// Calculate pointer to s.out[cap(s.out)] (a past-end pointer)
 	ADDQ R10, 64(SP)
@@ -3814,11 +4118,12 @@ check_offset:
 	MOVQ R12, CX
 	ADDQ 72(SP), CX
 	CMPQ R13, CX
-	JG   error_match_off_too_big
-	CMPQ R13, 88(SP)
+	JG   check_dict
+	CMPQ R13, 104(SP)
 	JG   error_match_off_too_big
 
 	// Copy match from history
+copy_from_history:
 	MOVQ R13, CX
 	SUBQ R12, CX
 	JLS  copy_match
@@ -3846,9 +4151,19 @@ copy_4_loop:
 copy_4_small:
 	CMPQ AX, $0x03
 	JE   copy_4_move_3
+	JB   copy_4_move_1or2
 	CMPQ AX, $0x08
 	JB   copy_4_move_4through7
 	JMP  copy_4_move_8through16
+
+copy_4_move_1or2:
+	MOVB (R14), CL
+	MOVB -1(R14)(AX*1), R13
+	MOVB CL, (R10)
+	MOVB R13, -1(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+	JMP  copy_4_end
 
 copy_4_move_3:
 	MOVWQZX (R14), CX
@@ -4044,6 +4359,138 @@ copy_slow_3:
 	INCQ    R10
 	DECQ    AX
 	JNZ     copy_slow_3
+	JMP     handle_loop
+
+	// Copy match from dictionary (mo > outPosition + len(hist))
+check_dict:
+	MOVQ R13, CX
+	SUBQ R12, CX
+	SUBQ 72(SP), CX
+	CMPQ CX, 88(SP)
+	JG   error_match_off_too_big
+	MOVQ 96(SP), R14
+	SUBQ CX, R14
+	CMPQ AX, CX
+	JG   copy_all_from_dict
+	MOVQ AX, CX
+	SUBQ $0x10, CX
+	JB   copy_dict_small
+
+copy_dict_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R10)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R10
+	SUBQ   $0x10, CX
+	JAE    copy_dict_loop
+	LEAQ   16(R14)(CX*1), R14
+	LEAQ   16(R10)(CX*1), R10
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R10)
+	JMP    copy_dict_end
+
+copy_dict_small:
+	CMPQ AX, $0x03
+	JE   copy_dict_move_3
+	CMPQ AX, $0x08
+	JB   copy_dict_move_4through7
+	JMP  copy_dict_move_8through16
+
+copy_dict_move_3:
+	MOVWQZX (R14), CX
+	MOVB    2(R14), R13
+	MOVW    CX, (R10)
+	MOVB    R13, 2(R10)
+	ADDQ    AX, R14
+	ADDQ    AX, R10
+	JMP     copy_dict_end
+
+copy_dict_move_4through7:
+	MOVL (R14), CX
+	MOVL -4(R14)(AX*1), R13
+	MOVL CX, (R10)
+	MOVL R13, -4(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+	JMP  copy_dict_end
+
+copy_dict_move_8through16:
+	MOVQ (R14), CX
+	MOVQ -8(R14)(AX*1), R13
+	MOVQ CX, (R10)
+	MOVQ R13, -8(R10)(AX*1)
+	ADDQ AX, R14
+	ADDQ AX, R10
+
+copy_dict_end:
+	ADDQ AX, R12
+	JMP  handle_loop
+
+copy_all_from_dict:
+	MOVQ CX, R15
+	SUBQ $0x10, R15
+	JB   copy_dict_all_small
+
+copy_dict_all_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R10)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R10
+	SUBQ   $0x10, R15
+	JAE    copy_dict_all_loop
+	LEAQ   16(R14)(R15*1), R14
+	LEAQ   16(R10)(R15*1), R10
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R10)
+	JMP    copy_dict_all_end
+
+copy_dict_all_small:
+	CMPQ CX, $0x03
+	JE   copy_dict_all_move_3
+	JB   copy_dict_all_move_1or2
+	CMPQ CX, $0x08
+	JB   copy_dict_all_move_4through7
+	JMP  copy_dict_all_move_8through16
+
+copy_dict_all_move_1or2:
+	MOVB (R14), R15
+	MOVB -1(R14)(CX*1), BP
+	MOVB R15, (R10)
+	MOVB BP, -1(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_3:
+	MOVWQZX (R14), R15
+	MOVB    2(R14), BP
+	MOVW    R15, (R10)
+	MOVB    BP, 2(R10)
+	ADDQ    CX, R14
+	ADDQ    CX, R10
+	JMP     copy_dict_all_end
+
+copy_dict_all_move_4through7:
+	MOVL (R14), R15
+	MOVL -4(R14)(CX*1), BP
+	MOVL R15, (R10)
+	MOVL BP, -4(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_8through16:
+	MOVQ (R14), R15
+	MOVQ -8(R14)(CX*1), BP
+	MOVQ R15, (R10)
+	MOVQ BP, -8(R10)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R10
+
+copy_dict_all_end:
+	ADDQ CX, R12
+	SUBQ CX, AX
+	JMP  copy_from_history
 
 handle_loop:
 	DECQ 32(SP)
@@ -4077,7 +4524,7 @@ loop_finished:
 sequenceDecs_decodeSync_safe_amd64_error_match_len_ofs_mismatch:
 	MOVQ 48(SP), AX
 	MOVQ ctx+16(FP), CX
-	MOVQ AX, 216(CX)
+	MOVQ AX, 240(CX)
 	MOVQ $0x00000001, ret+24(FP)
 	RET
 
@@ -4085,7 +4532,7 @@ sequenceDecs_decodeSync_safe_amd64_error_match_len_ofs_mismatch:
 sequenceDecs_decodeSync_safe_amd64_error_match_len_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ $0x00000002, ret+24(FP)
 	RET
 
@@ -4093,7 +4540,7 @@ sequenceDecs_decodeSync_safe_amd64_error_match_len_too_big:
 error_match_off_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 40(SP), CX
-	MOVQ CX, 224(AX)
+	MOVQ CX, 248(AX)
 	MOVQ R12, 136(AX)
 	MOVQ $0x00000003, ret+24(FP)
 	RET
@@ -4102,7 +4549,7 @@ error_match_off_too_big:
 error_not_enough_literals:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ $0x00000004, ret+24(FP)
 	RET
 
@@ -4115,16 +4562,16 @@ error_overread:
 error_not_enough_space:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ R12, 136(AX)
 	MOVQ $0x00000005, ret+24(FP)
 	RET
 
 // func sequenceDecs_decodeSync_safe_bmi2(s *sequenceDecs, br *bitReader, ctx *decodeSyncAsmContext) int
 // Requires: BMI, BMI2, CMOV, SSE
-TEXT ·sequenceDecs_decodeSync_safe_bmi2(SB), $96-32
+TEXT ·sequenceDecs_decodeSync_safe_bmi2(SB), $112-32
 	MOVQ    br+8(FP), BX
 	MOVQ    24(BX), AX
 	MOVBQZX 40(BX), DX
@@ -4153,14 +4600,20 @@ TEXT ·sequenceDecs_decodeSync_safe_bmi2(SB), $96-32
 	MOVQ    R10, 64(SP)
 	MOVQ    144(CX), R10
 	MOVQ    136(CX), R11
-	MOVQ    200(CX), R12
-	MOVQ    R12, 88(SP)
+	MOVQ    224(CX), R12
+	MOVQ    R12, 104(SP)
 	MOVQ    176(CX), R12
 	MOVQ    R12, 80(SP)
-	MOVQ    184(CX), CX
-	MOVQ    CX, 72(SP)
+	MOVQ    184(CX), R12
+	MOVQ    R12, 72(SP)
+	MOVQ    200(CX), R12
+	MOVQ    R12, 96(SP)
+	MOVQ    208(CX), CX
+	MOVQ    CX, 88(SP)
 	MOVQ    72(SP), CX
 	ADDQ    CX, 80(SP)
+	MOVQ    88(SP), CX
+	ADDQ    CX, 96(SP)
 
 	// Calculate pointer to s.out[cap(s.out)] (a past-end pointer)
 	ADDQ R9, 64(SP)
@@ -4453,11 +4906,12 @@ check_offset:
 	MOVQ R11, R12
 	ADDQ 72(SP), R12
 	CMPQ R13, R12
-	JG   error_match_off_too_big
-	CMPQ R13, 88(SP)
+	JG   check_dict
+	CMPQ R13, 104(SP)
 	JG   error_match_off_too_big
 
 	// Copy match from history
+copy_from_history:
 	MOVQ R13, R12
 	SUBQ R11, R12
 	JLS  copy_match
@@ -4485,9 +4939,19 @@ copy_4_loop:
 copy_4_small:
 	CMPQ CX, $0x03
 	JE   copy_4_move_3
+	JB   copy_4_move_1or2
 	CMPQ CX, $0x08
 	JB   copy_4_move_4through7
 	JMP  copy_4_move_8through16
+
+copy_4_move_1or2:
+	MOVB (R14), R12
+	MOVB -1(R14)(CX*1), R13
+	MOVB R12, (R9)
+	MOVB R13, -1(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+	JMP  copy_4_end
 
 copy_4_move_3:
 	MOVWQZX (R14), R12
@@ -4683,6 +5147,138 @@ copy_slow_3:
 	INCQ    R9
 	DECQ    CX
 	JNZ     copy_slow_3
+	JMP     handle_loop
+
+	// Copy match from dictionary (mo > outPosition + len(hist))
+check_dict:
+	MOVQ R13, R12
+	SUBQ R11, R12
+	SUBQ 72(SP), R12
+	CMPQ R12, 88(SP)
+	JG   error_match_off_too_big
+	MOVQ 96(SP), R14
+	SUBQ R12, R14
+	CMPQ CX, R12
+	JG   copy_all_from_dict
+	MOVQ CX, R12
+	SUBQ $0x10, R12
+	JB   copy_dict_small
+
+copy_dict_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R9)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R9
+	SUBQ   $0x10, R12
+	JAE    copy_dict_loop
+	LEAQ   16(R14)(R12*1), R14
+	LEAQ   16(R9)(R12*1), R9
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R9)
+	JMP    copy_dict_end
+
+copy_dict_small:
+	CMPQ CX, $0x03
+	JE   copy_dict_move_3
+	CMPQ CX, $0x08
+	JB   copy_dict_move_4through7
+	JMP  copy_dict_move_8through16
+
+copy_dict_move_3:
+	MOVWQZX (R14), R12
+	MOVB    2(R14), R13
+	MOVW    R12, (R9)
+	MOVB    R13, 2(R9)
+	ADDQ    CX, R14
+	ADDQ    CX, R9
+	JMP     copy_dict_end
+
+copy_dict_move_4through7:
+	MOVL (R14), R12
+	MOVL -4(R14)(CX*1), R13
+	MOVL R12, (R9)
+	MOVL R13, -4(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+	JMP  copy_dict_end
+
+copy_dict_move_8through16:
+	MOVQ (R14), R12
+	MOVQ -8(R14)(CX*1), R13
+	MOVQ R12, (R9)
+	MOVQ R13, -8(R9)(CX*1)
+	ADDQ CX, R14
+	ADDQ CX, R9
+
+copy_dict_end:
+	ADDQ CX, R11
+	JMP  handle_loop
+
+copy_all_from_dict:
+	MOVQ R12, R15
+	SUBQ $0x10, R15
+	JB   copy_dict_all_small
+
+copy_dict_all_loop:
+	MOVUPS (R14), X0
+	MOVUPS X0, (R9)
+	ADDQ   $0x10, R14
+	ADDQ   $0x10, R9
+	SUBQ   $0x10, R15
+	JAE    copy_dict_all_loop
+	LEAQ   16(R14)(R15*1), R14
+	LEAQ   16(R9)(R15*1), R9
+	MOVUPS -16(R14), X0
+	MOVUPS X0, -16(R9)
+	JMP    copy_dict_all_end
+
+copy_dict_all_small:
+	CMPQ R12, $0x03
+	JE   copy_dict_all_move_3
+	JB   copy_dict_all_move_1or2
+	CMPQ R12, $0x08
+	JB   copy_dict_all_move_4through7
+	JMP  copy_dict_all_move_8through16
+
+copy_dict_all_move_1or2:
+	MOVB (R14), R15
+	MOVB -1(R14)(R12*1), BP
+	MOVB R15, (R9)
+	MOVB BP, -1(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_3:
+	MOVWQZX (R14), R15
+	MOVB    2(R14), BP
+	MOVW    R15, (R9)
+	MOVB    BP, 2(R9)
+	ADDQ    R12, R14
+	ADDQ    R12, R9
+	JMP     copy_dict_all_end
+
+copy_dict_all_move_4through7:
+	MOVL (R14), R15
+	MOVL -4(R14)(R12*1), BP
+	MOVL R15, (R9)
+	MOVL BP, -4(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+	JMP  copy_dict_all_end
+
+copy_dict_all_move_8through16:
+	MOVQ (R14), R15
+	MOVQ -8(R14)(R12*1), BP
+	MOVQ R15, (R9)
+	MOVQ BP, -8(R9)(R12*1)
+	ADDQ R12, R14
+	ADDQ R12, R9
+
+copy_dict_all_end:
+	ADDQ R12, R11
+	SUBQ R12, CX
+	JMP  copy_from_history
 
 handle_loop:
 	DECQ 32(SP)
@@ -4716,7 +5312,7 @@ loop_finished:
 sequenceDecs_decodeSync_safe_bmi2_error_match_len_ofs_mismatch:
 	MOVQ 48(SP), AX
 	MOVQ ctx+16(FP), CX
-	MOVQ AX, 216(CX)
+	MOVQ AX, 240(CX)
 	MOVQ $0x00000001, ret+24(FP)
 	RET
 
@@ -4724,7 +5320,7 @@ sequenceDecs_decodeSync_safe_bmi2_error_match_len_ofs_mismatch:
 sequenceDecs_decodeSync_safe_bmi2_error_match_len_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ $0x00000002, ret+24(FP)
 	RET
 
@@ -4732,7 +5328,7 @@ sequenceDecs_decodeSync_safe_bmi2_error_match_len_too_big:
 error_match_off_too_big:
 	MOVQ ctx+16(FP), AX
 	MOVQ 40(SP), CX
-	MOVQ CX, 224(AX)
+	MOVQ CX, 248(AX)
 	MOVQ R11, 136(AX)
 	MOVQ $0x00000003, ret+24(FP)
 	RET
@@ -4741,7 +5337,7 @@ error_match_off_too_big:
 error_not_enough_literals:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ $0x00000004, ret+24(FP)
 	RET
 
@@ -4754,9 +5350,9 @@ error_overread:
 error_not_enough_space:
 	MOVQ ctx+16(FP), AX
 	MOVQ 56(SP), CX
-	MOVQ CX, 208(AX)
+	MOVQ CX, 232(AX)
 	MOVQ 48(SP), CX
-	MOVQ CX, 216(AX)
+	MOVQ CX, 240(AX)
 	MOVQ R11, 136(AX)
 	MOVQ $0x00000005, ret+24(FP)
 	RET
