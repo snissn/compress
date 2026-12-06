@@ -28,8 +28,9 @@ type blockEnc struct {
 	recentOffsets     [3]uint32
 	prevRecentOffsets [3]uint32
 
-	last   bool
-	lowMem bool
+	last           bool
+	lowMem         bool
+	dictFastDecode bool
 }
 
 // init should be used once the block has been created.
@@ -357,10 +358,18 @@ func (b *blockEnc) encodeLits(lits []byte, raw bool) error {
 	)
 	if b.dictLitEnc != nil {
 		b.litEnc.TransferCTable(b.dictLitEnc)
-		b.litEnc.Reuse = huff0.ReusePolicyAllow
+		if b.dictFastDecode {
+			b.litEnc.Reuse = huff0.ReusePolicyMust
+		} else {
+			b.litEnc.Reuse = huff0.ReusePolicyAllow
+		}
 		b.dictLitEnc = nil
 	}
-	if len(lits) >= 1024 {
+	min4X := 1024
+	if b.dictFastDecode && b.litEnc.Reuse == huff0.ReusePolicyMust {
+		min4X = 192
+	}
+	if len(lits) >= min4X {
 		// Use 4 Streams.
 		out, reUsed, err = huff0.Compress4X(lits, b.litEnc)
 	} else if len(lits) > 16 {
@@ -401,8 +410,10 @@ func (b *blockEnc) encodeLits(lits []byte, raw bool) error {
 		return err
 	}
 	// Compressed...
-	// Now, allow reuse
-	b.litEnc.Reuse = huff0.ReusePolicyAllow
+	// Now, allow reuse (keep ReusePolicyMust when dictFastDecode is active).
+	if !b.dictFastDecode || b.litEnc.Reuse != huff0.ReusePolicyMust {
+		b.litEnc.Reuse = huff0.ReusePolicyAllow
+	}
 	bh.setType(blockTypeCompressed)
 	var lh literalsHeader
 	if reUsed {
@@ -527,10 +538,18 @@ func (b *blockEnc) encode(org []byte, raw, rawAllLits bool) error {
 	)
 	if b.dictLitEnc != nil {
 		b.litEnc.TransferCTable(b.dictLitEnc)
-		b.litEnc.Reuse = huff0.ReusePolicyAllow
+		if b.dictFastDecode {
+			b.litEnc.Reuse = huff0.ReusePolicyMust
+		} else {
+			b.litEnc.Reuse = huff0.ReusePolicyAllow
+		}
 		b.dictLitEnc = nil
 	}
-	if len(b.literals) >= 1024 && !raw {
+	min4X := 1024
+	if b.dictFastDecode && b.litEnc.Reuse == huff0.ReusePolicyMust {
+		min4X = 192
+	}
+	if len(b.literals) >= min4X && !raw {
 		// Use 4 Streams.
 		out, reUsed, err = huff0.Compress4X(b.literals, b.litEnc)
 	} else if len(b.literals) > 16 && !raw {
@@ -596,7 +615,9 @@ func (b *blockEnc) encode(org []byte, raw, rawAllLits bool) error {
 		}
 		b.output = lh.appendTo(b.output)
 		b.output = append(b.output, out...)
-		b.litEnc.Reuse = huff0.ReusePolicyAllow
+		if !b.dictFastDecode || b.litEnc.Reuse != huff0.ReusePolicyMust {
+			b.litEnc.Reuse = huff0.ReusePolicyAllow
+		}
 		if debugEncoder {
 			println("Adding literals compressed")
 		}
@@ -757,7 +778,9 @@ func (b *blockEnc) encode(org []byte, raw, rawAllLits bool) error {
 		// Discard and encode as raw block.
 		b.output = b.encodeRawTo(b.output[:bhOffset], org)
 		b.popOffsets()
-		b.litEnc.Reuse = huff0.ReusePolicyNone
+		if !b.dictFastDecode || b.litEnc.Reuse != huff0.ReusePolicyMust {
+			b.litEnc.Reuse = huff0.ReusePolicyNone
+		}
 		return nil
 	}
 
@@ -792,6 +815,18 @@ func (b *blockEnc) chooseComp(cur, prev, preDef *fseEncoder, rle uint8) (*fseEnc
 	}
 	if prevSize != math.MaxUint32 {
 		prevSize += uint32(prev.actualTableLog)
+	}
+	if b.dictFastDecode && nSeq < 96 && (prevSize != math.MaxUint32 || predefSize != math.MaxUint32) {
+		if prevSize <= predefSize {
+			if debugEncoder {
+				println("Using previous (dictFastDecode)", prevSize>>3)
+			}
+			return prev, compModeRepeat, nil
+		}
+		if debugEncoder {
+			println("Using predefined (dictFastDecode)", predefSize>>3)
+		}
+		return preDef, compModePredefined, nil
 	}
 	if min(predefSize, prevSize) <= minNewSize(hist, nSeq) || forcePreDef {
 		if predefSize <= prevSize || forcePreDef {

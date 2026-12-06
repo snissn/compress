@@ -381,6 +381,7 @@ func (e *Encoder) nextBlock(final bool) error {
 			s.eofWritten = true
 		}
 
+		blk.dictFastDecode = e.o.dictFastDecode && e.o.dict != nil
 		s.err = blk.encode(src, e.o.noEntropy, !e.o.allLitEntropy)
 		if s.err != nil {
 			return s.err
@@ -433,6 +434,7 @@ func (e *Encoder) nextBlock(final bool) error {
 				}
 				s.wWg.Done()
 			}()
+			blk.dictFastDecode = e.o.dictFastDecode && e.o.dict != nil
 			s.writeErr = blk.encode(src, e.o.noEntropy, !e.o.allLitEntropy)
 			if s.writeErr != nil {
 				return
@@ -815,6 +817,7 @@ func (e *Encoder) encodeAll(enc encoder, src, dst []byte) []byte {
 		// Output directly to dst
 		blk.output = dst
 
+		blk.dictFastDecode = e.o.dictFastDecode && e.o.dict != nil
 		err := blk.encode(src, e.o.noEntropy, !e.o.allLitEntropy)
 		if err != nil {
 			panic(err)
@@ -838,6 +841,7 @@ func (e *Encoder) encodeAll(enc encoder, src, dst []byte) []byte {
 			if len(src) == 0 {
 				blk.last = true
 			}
+			blk.dictFastDecode = e.o.dictFastDecode && e.o.dict != nil
 			err := blk.encode(todo, e.o.noEntropy, !e.o.allLitEntropy)
 			if err != nil {
 				panic(err)
@@ -964,6 +968,7 @@ func (e *Encoder) encodeAllParts(enc encoder, src [][]byte, dst []byte) []byte {
 			if partIndex == lastPart && len(part) == 0 {
 				blk.last = true
 			}
+			blk.dictFastDecode = e.o.dictFastDecode && e.o.dict != nil
 			err := blk.encode(todo, e.o.noEntropy, !e.o.allLitEntropy)
 			if err != nil {
 				panic(err)
